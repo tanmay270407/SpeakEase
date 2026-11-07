@@ -23,6 +23,38 @@ export interface PythonMLDetectedEvent {
   requires_slp_review?: boolean;
 }
 
+export interface ExperimentalModelWindowEvent {
+  event:
+    | "prolongation_present_any"
+    | "block_present_any"
+    | "sound_repetition_present_any"
+    | "word_repetition_present_any"
+    | "interjection_present_any"
+    | string;
+  predicted: boolean;
+  model_score: number;
+}
+
+export interface ExperimentalModelWindowPrediction {
+  start_seconds: number;
+  end_seconds: number;
+  events: ExperimentalModelWindowEvent[];
+}
+
+export interface ExperimentalModelPredictionResult {
+  status: "success" | "unavailable" | "error";
+  experimental: boolean;
+  diagnostic: boolean;
+  model_name?: string;
+  model_type?: string;
+  duration_seconds?: number;
+  processed_windows?: number;
+  score_note: string;
+  reason?: string;
+  error?: string;
+  windows: ExperimentalModelWindowPrediction[];
+}
+
 export interface PythonMLAnalysisResponse {
   processing_status: "completed" | "insufficient_evidence" | "error";
   model_version: string;
@@ -52,6 +84,7 @@ export interface PythonMLAnalysisResponse {
     voiced_ratio_percent: number;
     clipped_frames?: number;
   };
+  experimental_model?: ExperimentalModelPredictionResult | null;
   error?: string;
 }
 

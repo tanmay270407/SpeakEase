@@ -144,6 +144,8 @@ export function PracticePage() {
   const [waveformBars, setWaveformBars] = useState<number[]>(new Array(24).fill(12));
 
   const [sessionId, setSessionId] = useState<string | null>(null);
+  const sessionIdRef = useRef<string | null>(null);
+  const audioUploadedRef = useRef<boolean>(false);
 
   // Check browser microphone permission state if Permissions API is available
   const checkMicrophonePermission = async () => {
@@ -316,6 +318,9 @@ export function PracticePage() {
     cleanupPreviewUrl();
     audioChunksRef.current = [];
     audioBlobRef.current = null;
+    sessionIdRef.current = null;
+    audioUploadedRef.current = false;
+    setSessionId(null);
     navigate("/dashboard");
   };
 
@@ -382,6 +387,9 @@ export function PracticePage() {
     setRecordingState("requesting");
     audioChunksRef.current = [];
     audioBlobRef.current = null;
+    sessionIdRef.current = null;
+    audioUploadedRef.current = false;
+    setSessionId(null);
     accumulatedMsRef.current = 0;
     activeSegmentStartRef.current = null;
     setDuration(0);
@@ -569,6 +577,9 @@ export function PracticePage() {
     cleanupPreviewUrl();
     audioChunksRef.current = [];
     audioBlobRef.current = null;
+    sessionIdRef.current = null;
+    audioUploadedRef.current = false;
+    setSessionId(null);
     accumulatedMsRef.current = 0;
     activeSegmentStartRef.current = null;
     setDuration(0);
@@ -621,6 +632,8 @@ export function PracticePage() {
     setRecordedFileSize(0);
     setErrorMsg(null);
     setInterruptionNotice(null);
+    sessionIdRef.current = null;
+    audioUploadedRef.current = false;
     setSessionId(null);
     setRecordingState("idle");
     setStep("ready");
@@ -651,6 +664,12 @@ export function PracticePage() {
 
   // Submit confirmed recording: Upload -> Save Metadata -> Run Real Speech Analysis
   const handleSubmitRecording = async () => {
+    // If recording was already uploaded in a previous attempt, retry analysis directly without re-uploading
+    if (sessionIdRef.current && audioUploadedRef.current) {
+      await handleRetryAnalysisOnly();
+      return;
+    }
+
     const audioBlob = audioBlobRef.current;
     if (!audioBlob || audioBlob.size === 0) {
       setErrorMsg("No valid audio recording found to upload. Please retake your recording.");
@@ -673,7 +692,7 @@ export function PracticePage() {
     setErrorMsg(null);
     setStep("uploading");
 
-    let activeSessionId = sessionId;
+    let activeSessionId = sessionIdRef.current || sessionId;
 
     try {
       const { data: { session: authSession } } = await supabase.auth.getSession();
@@ -719,6 +738,7 @@ export function PracticePage() {
         }
 
         activeSessionId = sessionData.id;
+        sessionIdRef.current = activeSessionId;
         setSessionId(activeSessionId);
 
         if (activeConsentId) {
@@ -728,16 +748,19 @@ export function PracticePage() {
         }
       }
 
-      // 3. Upload recording directly to Supabase Storage bucket `session_audio` (client-side backup)
+      // 3. Upload recording directly to Supabase Storage bucket `session_audio`
       const cleanMime = (recordedMimeType || "audio/webm").split(";")[0].trim();
       const storagePath = `${profile.id}/${activeSessionId}.${recordedExtension}`;
       try {
-        await supabase.storage
+        const { error: storageUploadError } = await supabase.storage
           .from("session_audio")
           .upload(storagePath, audioBlob, {
             contentType: cleanMime,
             upsert: true,
           });
+        if (!storageUploadError) {
+          audioUploadedRef.current = true;
+        }
       } catch (storageErr) {
         console.warn("Direct Supabase storage upload notice (backend will also persist):", storageErr);
       }
@@ -758,33 +781,76 @@ export function PracticePage() {
       );
       formData.append("audio", audioBlob, `recording.${recordedExtension}`);
 
-      const response = await fetch("/api/analyze-speech", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${authSession.access_token}`,
-        },
-        body: formData,
-      });
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort("request_timeout"), 90000);
+
+      let response: Response;
+      try {
+        response = await fetch("/api/analyze-speech", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${authSession.access_token}`,
+            Accept: "application/json",
+          },
+          body: formData,
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timeoutId);
+      }
+
+      const contentType = (response.headers.get("content-type") || "").toLowerCase();
+      const rawText = await response.text();
+      let parsedJson: any = null;
+
+      if (contentType.includes("application/json")) {
+        try {
+          parsedJson = rawText ? JSON.parse(rawText) : null;
+        } catch (_jsonErr) {
+          parsedJson = null;
+        }
+      }
 
       if (!response.ok) {
-        const errData = await response.json().catch(() => ({}));
-        const errMessage = errData.error || errData.details || "Failed to process practice recording.";
+        const errMessage =
+          parsedJson?.error ||
+          parsedJson?.details ||
+          (rawText.trim().startsWith("<")
+            ? `The analysis server returned an unexpected HTML error page (HTTP ${response.status}). Your recording is saved—please retry analysis.`
+            : `Failed to process practice recording (HTTP ${response.status}).`);
 
-        if (response.status === 400 || response.status === 401 || response.status === 403 || response.status === 404) {
+        if (
+          !audioUploadedRef.current &&
+          (response.status === 400 || response.status === 401 || response.status === 403 || response.status === 404)
+        ) {
           setErrorMsg(errMessage);
           setStep("upload_error");
           return;
         }
 
-        // 503 means audio was saved in Stage 1, but downstream AI analysis encountered an issue
+        // Audio was saved in Step 3 or Stage 1 of backend pipeline; allow retrying analysis without re-recording
+        audioUploadedRef.current = true;
         setErrorMsg(errMessage);
         setStep("processing_error");
         return;
       }
 
-      const result = await response.json();
-      if (!result || !result.success) {
-        setErrorMsg("Analysis did not return a complete result. You can retry analysis below.");
+      audioUploadedRef.current = true;
+
+      if (!contentType.includes("application/json") || !parsedJson) {
+        setErrorMsg(
+          "The speech analysis service returned a non-JSON response. Your recording is safely stored—please click Retry Analysis below."
+        );
+        setStep("processing_error");
+        return;
+      }
+
+      if (!parsedJson.success) {
+        setErrorMsg(
+          parsedJson.error ||
+            parsedJson.details ||
+            "Analysis did not return a complete result. You can retry analysis below."
+        );
         setStep("processing_error");
         return;
       }
@@ -796,9 +862,46 @@ export function PracticePage() {
         navigate(`/practice/${activeSessionId}`);
       }, 450);
     } catch (err: any) {
-      console.error("Recording upload/submission error:", err);
+      console.warn("Recording upload/submission notice:", err);
+      const isAbort =
+        err === "request_timeout" ||
+        err?.name === "AbortError" ||
+        err?.name === "TimeoutError" ||
+        (typeof err?.message === "string" && err.message.toLowerCase().includes("aborted"));
+      const isHtmlSyntaxError =
+        typeof err?.message === "string" &&
+        (err.message.includes("Unexpected token '<'") || err.message.includes("is not valid JSON"));
+
+      if (sessionIdRef.current) {
+        try {
+          const { data: checkSession } = await (supabase.from("sessions") as any)
+            .select("analysis_status")
+            .eq("id", sessionIdRef.current)
+            .maybeSingle();
+          if (checkSession?.analysis_status === "completed") {
+            setStep("completed");
+            cleanupPreviewUrl();
+            navigate(`/practice/${sessionIdRef.current}`);
+            return;
+          }
+        } catch (_) {}
+      }
+
+      if (isAbort || isHtmlSyntaxError || audioUploadedRef.current) {
+        if (sessionIdRef.current) {
+          audioUploadedRef.current = true;
+        }
+        setErrorMsg(
+          isAbort
+            ? "Speech analysis timed out. Your recording is safely saved—please click Retry Analysis."
+            : err?.message || "Speech analysis is temporarily unavailable. Your recording is saved—please click Retry Analysis."
+        );
+        setStep(sessionIdRef.current ? "processing_error" : "upload_error");
+        return;
+      }
+
       setErrorMsg(
-        err.message ||
+        err?.message ||
           "Network error while uploading your recording. Your audio is still preserved in memory—please retry uploading."
       );
       setStep("upload_error");
@@ -807,7 +910,8 @@ export function PracticePage() {
 
   // Retry analysis when audio is already saved on the server
   const handleRetryAnalysisOnly = async () => {
-    if (!sessionId) {
+    const targetSessionId = sessionIdRef.current || sessionId;
+    if (!targetSessionId) {
       await handleSubmitRecording();
       return;
     }
@@ -817,27 +921,82 @@ export function PracticePage() {
       const { data: { session: authSession } } = await supabase.auth.getSession();
       if (!authSession?.access_token) throw new Error("Not authenticated");
 
-      const response = await fetch(`/api/sessions/${sessionId}/retry-analysis`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${authSession.access_token}`,
-          "Content-Type": "application/json",
-        },
-      });
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort("request_timeout"), 90000);
+
+      let response: Response;
+      try {
+        response = await fetch(`/api/sessions/${targetSessionId}/retry-analysis`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${authSession.access_token}`,
+            "Content-Type": "application/json",
+            Accept: "application/json",
+          },
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timeoutId);
+      }
+
+      const contentType = (response.headers.get("content-type") || "").toLowerCase();
+      const rawText = await response.text();
+      let parsedJson: any = null;
+
+      if (contentType.includes("application/json")) {
+        try {
+          parsedJson = rawText ? JSON.parse(rawText) : null;
+        } catch (_) {
+          parsedJson = null;
+        }
+      }
 
       if (!response.ok) {
-        const errData = await response.json().catch(() => ({}));
-        throw new Error(errData.error || "Speech analysis is temporarily unavailable.");
+        throw new Error(
+          parsedJson?.error ||
+            parsedJson?.details ||
+            `Speech analysis failed (HTTP ${response.status}). Please try again.`
+        );
+      }
+
+      if (!contentType.includes("application/json") || !parsedJson || !parsedJson.success) {
+        throw new Error(
+          parsedJson?.error ||
+            "The speech analysis service returned an incomplete or non-JSON response. Please try again."
+        );
       }
 
       setStep("completed");
       cleanupPreviewUrl();
       setTimeout(() => {
-        navigate(`/practice/${sessionId}`);
+        navigate(`/practice/${targetSessionId}`);
       }, 450);
     } catch (err: any) {
-      console.error("Retry analysis error:", err);
-      setErrorMsg(err.message || "Speech analysis is temporarily unavailable.");
+      console.warn("Retry analysis notice:", err);
+      const isAbort =
+        err === "request_timeout" ||
+        err?.name === "AbortError" ||
+        err?.name === "TimeoutError" ||
+        (typeof err?.message === "string" && err.message.toLowerCase().includes("aborted"));
+
+      try {
+        const { data: checkSession } = await (supabase.from("sessions") as any)
+          .select("analysis_status")
+          .eq("id", targetSessionId)
+          .maybeSingle();
+        if (checkSession?.analysis_status === "completed") {
+          setStep("completed");
+          cleanupPreviewUrl();
+          navigate(`/practice/${targetSessionId}`);
+          return;
+        }
+      } catch (_) {}
+
+      setErrorMsg(
+        isAbort
+          ? "Speech analysis timed out. Your recording is safely saved—please try again."
+          : err?.message || "Speech analysis is temporarily unavailable."
+      );
       setStep("processing_error");
     }
   };

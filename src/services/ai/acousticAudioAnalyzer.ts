@@ -190,7 +190,8 @@ export function analyzeAudioAcoustics({
       overallWpm,
       activeWpm: overallWpm,
       wordCount,
-      rateFormula: "WPM = spoken words ÷ active speech duration in minutes",
+      rateFormula:
+        "Speaking Rate (overallWpm) = spoken words ÷ total duration in minutes; Articulation Rate (activeWpm) = spoken words ÷ active speech duration in minutes",
       voicedRatioPercent: 0,
       signalToNoiseRatioDb: 0,
       energyStability: 0,
@@ -614,7 +615,8 @@ export function analyzeAudioAcoustics({
     overallWpm,
     activeWpm,
     wordCount,
-    rateFormula: "WPM = spoken words ÷ active speech duration in minutes",
+    rateFormula:
+      "Speaking Rate (overallWpm) = spoken words ÷ total duration in minutes; Articulation Rate (activeWpm) = spoken words ÷ active speech duration in minutes",
 
     voicedRatioPercent,
     signalToNoiseRatioDb,

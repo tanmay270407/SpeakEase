@@ -9,6 +9,12 @@ import { formatDuration } from "../../lib/utils";
 import { getExerciseDetailsById } from "../../data/exerciseDetailsData";
 import { Avatar } from "../../components/Avatar";
 import { CardSkeleton } from "../../components/ui/Skeleton";
+import {
+  calculateFluencyScore,
+  calculateVerifiedSpeakingRate,
+  extractSupportedPatternCounts,
+  extractReliableSpokenWordCount,
+} from "../../lib/practiceFluency";
 
 export function SLPDashboard() {
   const { profile } = useAuth();
@@ -91,23 +97,56 @@ export function SLPDashboard() {
           });
           setInactivePatients(inactive);
 
-          // 5. Fetch speech metrics for recent sessions
+          // 5. Fetch speech metrics and AI observations for recent sessions
           const sessionIds = validSessions.slice(0, 10).map((s: any) => s.id);
-          const { data: metrics } = await (supabase.from('speech_metrics') as any)
-            .select('id, session_id, repetitions, pauses, prolongations, speech_rate, created_at')
-            .in('session_id', sessionIds)
-            .order('created_at', { ascending: false });
+          const [metricsRes, obsRes] = await Promise.all([
+            (supabase.from('speech_metrics') as any)
+              .select('*')
+              .in('session_id', sessionIds),
+            (supabase.from('ai_observations') as any)
+              .select('*')
+              .in('session_id', sessionIds),
+          ]);
+          const metricsMap = new Map<string, any>((metricsRes.data || []).map((m: any) => [m.session_id, m.metrics || m]));
+          const obsMap = new Map<string, any>((obsRes.data || []).map((o: any) => [o.session_id, o]));
 
-          const formattedMetrics = (metrics || []).map((m: any) => {
-            const wpm = Number(m.speech_rate) || 0;
-            const fluency = Math.min(10, Math.max(1, 10 - ((m.repetitions || 0) * 1.5 + (m.pauses || 0) * 0.8)));
-            const pacing = wpm >= 100 && wpm <= 160 ? 9.5 : wpm > 0 ? 7.5 : 5.0;
+          const formattedMetrics = validSessions.slice(0, 10).map((sess: any) => {
+            const m: any = metricsMap.get(sess.id);
+            const o: any = obsMap.get(sess.id);
+            const ai = o?.ai_analysis || (o?.practice_focus ? o : null) || sess.ai_analysis || null;
+            const patterns = extractSupportedPatternCounts(ai, m);
+            const transcript = sess.transcript || o?.transcript || ai?.transcript || m?.transcript || "";
+            const wordCount = extractReliableSpokenWordCount({ transcriptText: transcript, aiWordCount: ai?.speechRate?.wordCount });
+            const dur = Number(sess.duration) || 0;
+            const verified = calculateVerifiedSpeakingRate({
+              wordCount,
+              durationSec: dur,
+              storedWpm: m?.speech_rate ? Number(m.speech_rate) : ai?.speechRate?.wpm,
+            });
+            const fluency = calculateFluencyScore({
+              hasAnalysisCompleted: sess.analysis_status === 'completed' || m !== undefined,
+              isInsufficientEvidence: ai?.processingStatus === 'insufficient_evidence',
+              hasMetrics: m !== undefined || ai !== null,
+              durationSec: dur,
+              wordCount: verified.reliableWordCount ?? 0,
+              repCount: patterns.repCount,
+              prolCount: patterns.prolCount,
+              blockCount: patterns.blockCount,
+              wpm: verified.wpm ?? 0,
+              exerciseId: sess.exercise_id,
+            });
+
             return {
-              id: m.id,
-              session_id: m.session_id,
-              fluency_score: fluency,
-              articulation_score: pacing,
-              speech_rate: wpm
+              sessionId: sess.id,
+              patientName: sess.profiles?.full_name || 'Patient',
+              exerciseTitle: sess.exercises?.name || (sess.exercise_id ? getExerciseDetailsById(sess.exercise_id)?.title || 'Exercise Routine' : 'Practice Session'),
+              duration: dur,
+              wpm: verified.wpm,
+              fluencyPercentage: fluency.available ? fluency.percentage : null,
+              fluencyStatus: fluency.status,
+              repCount: patterns.repCount,
+              prolCount: patterns.prolCount,
+              blockCount: patterns.blockCount,
             };
           });
           setSpeechMetrics(formattedMetrics);
@@ -395,34 +434,74 @@ export function SLPDashboard() {
         </Card>
 
         <Card className="border-slate-200 shadow-sm overflow-hidden flex flex-col h-[380px] sm:h-[400px]">
-          <CardHeader className="shrink-0 border-b border-slate-100 py-4 px-6 bg-slate-50/50">
-            <CardTitle className="text-lg">Recent Speech Metrics</CardTitle>
-            <CardDescription>Metrics from latest sessions.</CardDescription>
+          <CardHeader className="shrink-0 border-b border-slate-100 py-4 px-6 bg-slate-50/50 flex flex-row items-center justify-between">
+            <div>
+              <CardTitle className="text-lg">Recent Practice Scores</CardTitle>
+              <CardDescription>Verified fluency & speech patterns from recent sessions.</CardDescription>
+            </div>
+            <Link
+              to="/slp/sessions"
+              className="text-xs text-indigo-600 hover:text-indigo-800 font-medium inline-flex items-center gap-1"
+            >
+              All Sessions <ArrowRight className="w-3.5 h-3.5" />
+            </Link>
           </CardHeader>
           <CardContent className="p-0 flex-1 overflow-y-auto min-h-0 divide-y divide-slate-100 overscroll-contain">
             {speechMetrics.length === 0 ? (
               <div className="h-full flex flex-col items-center justify-center p-8 text-center text-sm text-slate-500 italic">
-                No metrics found.
+                No recent practice sessions found.
               </div>
             ) : (
               <div className="divide-y divide-slate-100">
-                {speechMetrics.map((metric) => (
-                  <div key={metric.id} className="p-4 space-y-2">
-                    <div className="flex justify-between items-center text-sm">
-                      <span className="text-slate-500">Fluency</span>
-                      <span className="font-medium">{metric.fluency_score.toFixed(1)}/10</span>
+                {speechMetrics.map((item) => (
+                  <Link
+                    key={item.sessionId}
+                    to={`/slp/sessions?sessionId=${item.sessionId}`}
+                    className="block p-4 hover:bg-slate-50/80 transition-colors space-y-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <span className="font-semibold text-slate-900 text-sm block truncate">
+                          {item.patientName}
+                        </span>
+                        <span className="text-xs text-slate-500 block truncate">
+                          {item.exerciseTitle} • {formatDuration(item.duration)}
+                        </span>
+                      </div>
+                      <div className="text-right shrink-0">
+                        {item.fluencyPercentage !== null ? (
+                          <div className="flex items-baseline gap-1.5 justify-end">
+                            <span className="text-xs text-slate-500 font-medium">{item.fluencyStatus}</span>
+                            <span className="text-base font-bold text-indigo-600 tabular-nums">
+                              {item.fluencyPercentage}%
+                            </span>
+                          </div>
+                        ) : (
+                          <span className="text-xs text-slate-400">Score unavailable</span>
+                        )}
+                      </div>
                     </div>
-                    <div className="w-full bg-slate-100 rounded-full h-1.5">
-                      <div className="bg-indigo-600 h-1.5 rounded-full" style={{ width: `${(metric.fluency_score / 10) * 100}%` }} />
+
+                    <div className="w-full bg-slate-100 rounded-full h-1.5 overflow-hidden">
+                      {item.fluencyPercentage !== null && (
+                        <div
+                          className="bg-indigo-600 h-1.5 rounded-full transition-all duration-300"
+                          style={{ width: `${item.fluencyPercentage}%` }}
+                        />
+                      )}
                     </div>
-                    <div className="flex justify-between items-center text-sm pt-2">
-                      <span className="text-slate-500">Articulation</span>
-                      <span className="font-medium">{metric.articulation_score.toFixed(1)}/10</span>
+
+                    <div className="flex items-center justify-between text-[11px] text-slate-500 pt-0.5">
+                      <span>Rate: <strong className="text-slate-700">{item.wpm ? `${item.wpm} WPM` : "—"}</strong></span>
+                      <span className="flex items-center gap-2">
+                        <span>Rep: <strong className="text-slate-700">{item.repCount}</strong></span>
+                        <span>•</span>
+                        <span>Prol: <strong className="text-slate-700">{item.prolCount}</strong></span>
+                        <span>•</span>
+                        <span>Blocks: <strong className="text-slate-700">{item.blockCount}</strong></span>
+                      </span>
                     </div>
-                    <div className="w-full bg-slate-100 rounded-full h-1.5">
-                      <div className="bg-teal-600 h-1.5 rounded-full" style={{ width: `${(metric.articulation_score / 10) * 100}%` }} />
-                    </div>
-                  </div>
+                  </Link>
                 ))}
               </div>
             )}

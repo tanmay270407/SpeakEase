@@ -1,6 +1,5 @@
 import { spawnSync } from "child_process";
 import { GoogleGenAI } from "@google/genai";
-import { transcribeAudioWithGnani } from "./gnaniService";
 import { processTranscriptWithGroq, transcribeAudioWithGroqWhisper, WhisperWordTimestamp } from "./groqService";
 import {
   analyzeSpeechWithGemini,
@@ -62,7 +61,7 @@ const ai = process.env.GEMINI_API_KEY
       apiKey: process.env.GEMINI_API_KEY,
       httpOptions: {
         headers: { "User-Agent": "aistudio-build" },
-        retryOptions: { attempts: 3 },
+        retryOptions: { attempts: 1 },
       },
     })
   : null;
@@ -78,29 +77,28 @@ function normalizeCount(val: any): number {
   return 0;
 }
 
-function calculatePracticeLevel(metrics?: {
+export function calculatePracticeLevel(metrics?: {
   repetitions?: number | null;
   pauses?: number | null;
   prolongations?: number | null;
+  blocks?: number | null;
   speech_rate?: number | string | null;
 } | null): { level: string; score: number; description: string } {
   if (!metrics) {
     return { level: "Developing", score: 2, description: "Based on this practice session." };
   }
   const rep = Number(metrics.repetitions) || 0;
-  const pause = Number(metrics.pauses) || 0;
   const prol = Number(metrics.prolongations) || 0;
+  const blk = Number(metrics.blocks) || 0;
   const rate = Number(metrics.speech_rate) || 0;
 
   let score = 4;
-  if (rep >= 4 || prol >= 3) {
+  if (rep >= 4 || prol >= 3 || blk >= 2) {
     score -= 2;
-  } else if (rep >= 2 || prol >= 1) {
+  } else if (rep >= 2 || prol >= 1 || blk >= 1) {
     score -= 1;
   }
-  if (pause >= 6) {
-    score -= 1;
-  }
+  // Natural pauses are never penalized
   if (rate > 0 && (rate < 80 || rate > 175)) {
     score -= 1;
   }
@@ -112,7 +110,7 @@ function calculatePracticeLevel(metrics?: {
     case 3:
       return { level: "Good Progress", score: 3, description: "Good speech control with minor hesitations observed." };
     case 2:
-      return { level: "Developing", score: 2, description: "Consistent practice will help build pacing and reduce pauses." };
+      return { level: "Developing", score: 2, description: "Consistent practice will help build steady pacing and gentle phrase initiation." };
     case 1:
     default:
       return { level: "Needs Practice", score: 1, description: "Focus on relaxed breathing and taking your time between sentences." };
@@ -120,7 +118,7 @@ function calculatePracticeLevel(metrics?: {
 }
 
 /**
- * Fallback Gemini Audio Transcriber if Gnani and Groq Whisper are unavailable.
+ * Fallback Gemini Multimodal Audio Transcriber if Groq Whisper is unavailable or fails.
  * Strictly performs verbatim speech-to-text transcription only (never used as an acoustic stammering detector).
  */
 export async function fallbackGeminiTranscription(audioBuffer: Buffer, mimeType: string) {
@@ -134,13 +132,7 @@ Transcribe only what is spoken in the audio (preserving any repeated words or sy
   "transcript": "<verbatim spoken words or empty string>"
 }`;
 
-  for (const model of [
-    "gemini-3.1-flash-lite",
-    "gemini-3.5-transcribe",
-    "gemini-3.8-flash",
-    "gemini-flash-latest",
-    "gemini-2.5-flash",
-  ]) {
+  for (const model of ["gemini-2.5-flash", "gemini-flash-latest"]) {
     try {
       const response = await ai.models.generateContent({
         model,
@@ -153,7 +145,11 @@ Transcribe only what is spoken in the audio (preserving any repeated words or sy
             ],
           },
         ],
-        config: model.includes("transcribe") ? {} : { responseMimeType: "application/json" },
+        config: {
+          responseMimeType: "application/json",
+          thinkingConfig: { thinkingBudget: 0 },
+          abortSignal: AbortSignal.timeout(8000),
+        },
       });
 
       const text = response.text;
@@ -173,7 +169,7 @@ Transcribe only what is spoken in the audio (preserving any repeated words or sy
 
 /**
  * Central Orchestration Service for the SpeakEase Multi-AI Processing Pipeline:
- * PATIENT VOICE -> GNANI.AI (Voice-to-Text) -> GROQ (Fast Processing) -> GEMINI (Deep Analysis & Next Practice) -> SUPABASE
+ * PATIENT VOICE -> GROQ WHISPER (Primary STT) / GEMINI (Fallback STT) -> GROQ (Fast Structuring) -> GEMINI (Deep Clinical Analysis) -> SUPABASE
  */
 export async function runSpeechAnalysisPipeline({
   sessionId,
@@ -264,8 +260,7 @@ export async function runSpeechAnalysisPipeline({
           console.warn("Metadata column update notice:", metaErr.message);
         }
       } catch (audioErr: any) {
-        console.error("[AUDIO_STORAGE_FAILED]:", audioErr.message);
-        throw audioErr;
+        console.warn("[AUDIO_DB_STORAGE_NOTICE] Direct Postgres session_audio write failed, falling back to Supabase Storage:", audioErr.message);
       }
     }
 
@@ -310,30 +305,42 @@ export async function runSpeechAnalysisPipeline({
 
   if (authoritativeDuration <= 0) authoritativeDuration = 1;
 
-  // STAGE 2: VOICE-TO-TEXT (GNANI.AI PRIMARY -> GROQ WHISPER -> GEMINI FALLBACK)
+  // STAGE 2: VOICE-TO-TEXT (GROQ WHISPER PRIMARY -> GEMINI MULTIMODAL FALLBACK)
   let transcript = "";
-  let transcriptionProvider = "gnani";
+  let transcriptionProvider = "groq-whisper";
   let wordTimestamps: WhisperWordTimestamp[] = [];
 
-  const gnaniResult = await transcribeAudioWithGnani(audioBuffer, mimeType);
-  const groqWhisperResult = await transcribeAudioWithGroqWhisper(audioBuffer, mimeType);
+  const groqWhisperResult = await transcribeAudioWithGroqWhisper(audioBuffer, mimeType).catch((groqErr) => {
+    console.warn("[transcription_notice] Primary Groq Whisper encountered an issue:", groqErr?.message || groqErr);
+    return null;
+  });
 
   if (groqWhisperResult?.words && groqWhisperResult.words.length > 0) {
     wordTimestamps = groqWhisperResult.words;
   }
 
-  if (gnaniResult && gnaniResult.transcript) {
-    transcript = gnaniResult.transcript;
-    transcriptionProvider = "gnani";
-  } else if (groqWhisperResult && groqWhisperResult.transcript) {
-    transcript = groqWhisperResult.transcript;
+  if (groqWhisperResult && groqWhisperResult.transcript && groqWhisperResult.transcript.trim().length > 0) {
+    transcript = groqWhisperResult.transcript.trim();
     transcriptionProvider = "groq-whisper";
   } else {
-    // Graceful fallback to Gemini verbatim speech transcription
-    console.log(`[transcription_notice] Engaging resilient Gemini verbatim transcriber for session ${sessionId}`);
-    const fallbackStt = await fallbackGeminiTranscription(audioBuffer, mimeType);
-    transcript = fallbackStt?.transcript || "";
-    transcriptionProvider = "gemini-fallback";
+    // Fallback to Gemini multimodal verbatim speech transcription
+    console.log(`[transcription_notice] Groq Whisper unavailable or empty, engaging resilient Gemini verbatim transcriber for session ${sessionId}`);
+    const fallbackStt = await fallbackGeminiTranscription(audioBuffer, mimeType).catch((gemErr) => {
+      console.warn("[transcription_notice] Gemini fallback transcriber error:", gemErr?.message || gemErr);
+      return null;
+    });
+
+    if (fallbackStt && fallbackStt.transcript && fallbackStt.transcript.trim().length > 0) {
+      transcript = fallbackStt.transcript.trim();
+      transcriptionProvider = "gemini-fallback";
+    }
+  }
+
+  // Ensure transcription failures produce a clear, actionable error rather than generating misleading results
+  if (!transcript || transcript.trim().length === 0) {
+    throw new Error(
+      "TRANSCRIPTION_FAILED: Could not transcribe spoken audio from this recording. Please ensure your microphone is working and speak clearly."
+    );
   }
 
   // Fetch reading passage text if assigned exercise or general practice session
@@ -372,9 +379,10 @@ export async function runSpeechAnalysisPipeline({
     pythonMlResult,
   });
 
-  // Calculate Speech Rate & Acoustic Indicators
+  // Calculate Speaking Rate (WPM = spoken words / total recording duration in minutes)
+  // Articulation rate (activeWpm) is kept separate inside acousticResult
   const wordCount = acousticResult.wordCount;
-  const calculatedWpm = acousticResult.activeWpm || acousticResult.overallWpm;
+  const calculatedWpm = acousticResult.overallWpm;
 
   // STAGE 3: FAST PROCESSING LAYER (GROQ)
   let groqResult = await processTranscriptWithGroq(transcript, {
@@ -385,8 +393,8 @@ export async function runSpeechAnalysisPipeline({
 
   const processingModel = groqResult?.provider === "groq" ? "groq/llama-3.3-70b" : "fast-parser";
 
-  // STAGE 4: HISTORICAL PATIENT CONTEXT & TREND COMPARISON
-  let priorContext = "Baseline practice session (no prior recorded session).";
+  // STAGE 4: HISTORICAL PATIENT CONTEXT & TREND COMPARISON (Same user & comparable exercise scope only)
+  let priorContext = "Baseline practice session (no prior comparable recorded session).";
   let historicalData: AreaHistoricalProgress = {
     hasHistory: false,
     sessionCount: 0,
@@ -394,15 +402,24 @@ export async function runSpeechAnalysisPipeline({
   };
 
   try {
-    const { data: priorSessions } = await supabase
+    const currentExerciseId = sessionInfo?.exercise_id || null;
+    const { data: rawPriorSessions } = await supabase
       .from("sessions")
-      .select("id, created_at, duration")
+      .select("id, created_at, duration, exercise_id, analysis_status")
       .eq("user_id", user.id)
       .neq("id", sessionId)
       .order("created_at", { ascending: false })
-      .limit(5);
+      .limit(10);
 
-    if (priorSessions && priorSessions.length > 0) {
+    const priorSessions = (rawPriorSessions || [])
+      .filter(
+        (s: any) =>
+          (s.exercise_id || null) === currentExerciseId &&
+          (!s.analysis_status || s.analysis_status === "completed")
+      )
+      .slice(0, 5);
+
+    if (priorSessions.length > 0) {
       const priorSessionIds = priorSessions.map((s: any) => s.id);
       const { data: priorMetricsList } = await supabase
         .from("speech_metrics")
@@ -438,7 +455,7 @@ export async function runSpeechAnalysisPipeline({
         const rateDiff = calculatedWpm - lastSession.wpm;
         const rateDiffStr = rateDiff > 0 ? `+${rateDiff} WPM` : `${rateDiff} WPM`;
 
-        priorContext = `Prior session on ${lastSession.date}: Speech rate ${lastSession.wpm} WPM, repetitions ${lastSession.repetitions}, pauses ${lastSession.pauses}.`;
+        priorContext = `Prior comparable session on ${lastSession.date}: Speech rate ${lastSession.wpm} WPM, repetitions ${lastSession.repetitions}, pauses ${lastSession.pauses}.`;
         historicalData = {
           hasHistory: true,
           sessionCount: formattedPrevious.length,
@@ -515,6 +532,9 @@ export async function runSpeechAnalysisPipeline({
       natural_pause: acousticResult.naturalPausesCount || 0,
     },
 
+    // Separate Experimental Scikit-Learn Model Output (Non-Diagnostic, Uncalibrated)
+    experimentalModel: pythonMlResult?.experimental_model || null,
+
     // Deep Unified Acoustic Analysis Data
     acousticAnalysis: acousticResult,
     events: acousticResult.events,
@@ -531,194 +551,203 @@ export async function runSpeechAnalysisPipeline({
     transcript,
   };
 
+  let persistedViaPool = false;
   if (pool) {
-    // Upsert speech_metrics (including blocks and fine-grained counts when columns exist)
     try {
-      await pool.query(
-        `INSERT INTO speech_metrics (
-           session_id, repetitions, pauses, prolongations, blocks,
-           sound_repetitions, syllable_repetitions, word_repetitions, interjections,
-           speech_rate, model_version, created_at
-         )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())
-         ON CONFLICT (session_id) DO UPDATE SET 
-           repetitions = EXCLUDED.repetitions,
-           pauses = EXCLUDED.pauses,
-           prolongations = EXCLUDED.prolongations,
-           blocks = EXCLUDED.blocks,
-           sound_repetitions = EXCLUDED.sound_repetitions,
-           syllable_repetitions = EXCLUDED.syllable_repetitions,
-           word_repetitions = EXCLUDED.word_repetitions,
-           interjections = EXCLUDED.interjections,
-           speech_rate = EXCLUDED.speech_rate,
-           model_version = EXCLUDED.model_version,
-           created_at = NOW()`,
-        [
-          sessionId,
-          finalMetrics.repetitions,
-          finalMetrics.pauses,
-          finalMetrics.prolongations,
-          finalMetrics.blocks,
-          acousticResult.soundRepetitionsCount || 0,
-          acousticResult.syllableRepetitionsCount || 0,
-          acousticResult.wordRepetitionsCount || 0,
-          acousticResult.interjectionsCount || 0,
-          finalMetrics.speech_rate,
-          acousticResult.modelVersion || "speakease-acoustic-dsp-v2.1",
-        ]
-      );
-    } catch (metricErr: any) {
-      console.warn("speech_metrics fallback:", metricErr.message);
-      await pool.query("DELETE FROM speech_metrics WHERE session_id = $1", [sessionId]);
-      await pool.query(
-        `INSERT INTO speech_metrics (session_id, repetitions, pauses, prolongations, speech_rate, created_at)
-         VALUES ($1, $2, $3, $4, $5, NOW())`,
-        [sessionId, finalMetrics.repetitions, finalMetrics.pauses, finalMetrics.prolongations, finalMetrics.speech_rate]
-      );
-    }
-
-    // Upsert ai_observations
-    try {
-      await pool.query(
-        `INSERT INTO ai_observations (
-           session_id, observation, observation_text, transcript, ai_analysis,
-           practice_focus, recommended_exercise, recommended_duration, patient_feedback,
-           slp_summary, recommendation_reason, ai_model, processing_model,
-           transcription_provider, ai_confidence, created_at
-         )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, NOW())
-         ON CONFLICT (session_id) DO UPDATE SET 
-           observation = EXCLUDED.observation,
-           observation_text = EXCLUDED.observation_text,
-           transcript = EXCLUDED.transcript,
-           ai_analysis = EXCLUDED.ai_analysis,
-           practice_focus = EXCLUDED.practice_focus,
-           recommended_exercise = EXCLUDED.recommended_exercise,
-           recommended_duration = EXCLUDED.recommended_duration,
-           patient_feedback = EXCLUDED.patient_feedback,
-           slp_summary = EXCLUDED.slp_summary,
-           recommendation_reason = EXCLUDED.recommendation_reason,
-           ai_model = EXCLUDED.ai_model,
-           processing_model = EXCLUDED.processing_model,
-           transcription_provider = EXCLUDED.transcription_provider,
-           ai_confidence = EXCLUDED.ai_confidence,
-           created_at = NOW()`,
-        [
-          sessionId,
-          observationText,
-          observationText,
-          transcript,
-          JSON.stringify(aiAnalysisPayload),
-          geminiResult.practiceFocus,
-          geminiResult.recommendedExercise,
-          geminiResult.recommendedDurationMinutes,
-          geminiResult.patientFeedback,
-          geminiResult.slpSummary,
-          geminiResult.recommendationReason,
-          geminiResult.modelUsed,
-          processingModel,
-          transcriptionProvider,
-          geminiResult.confidence,
-        ]
-      );
-    } catch (obsErr: any) {
-      console.warn("ai_observations fallback:", obsErr.message);
-      await pool.query("DELETE FROM ai_observations WHERE session_id = $1", [sessionId]);
-      await pool.query(
-        `INSERT INTO ai_observations (
-           session_id, observation, observation_text, transcript, ai_analysis,
-           practice_focus, recommended_exercise, recommended_duration, patient_feedback,
-           slp_summary, recommendation_reason, ai_model, processing_model,
-           transcription_provider, ai_confidence, created_at
-         )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, NOW())`,
-        [
-          sessionId,
-          observationText,
-          observationText,
-          transcript,
-          JSON.stringify(aiAnalysisPayload),
-          geminiResult.practiceFocus,
-          geminiResult.recommendedExercise,
-          geminiResult.recommendedDurationMinutes,
-          geminiResult.patientFeedback,
-          geminiResult.slpSummary,
-          geminiResult.recommendationReason,
-          geminiResult.modelUsed,
-          processingModel,
-          transcriptionProvider,
-          geminiResult.confidence,
-        ]
-      );
-    }
-
-    // Update sessions table
-    await pool.query(
-      `UPDATE sessions 
-       SET review_status = CASE WHEN review_status = 'REVIEWED' THEN review_status ELSE 'READY_FOR_REVIEW' END, 
-           analysis_status = 'completed', 
-           practice_level = $1,
-           analyzed_at = NOW(),
-           duration = COALESCE($2, duration),
-           transcript = $3,
-           ai_analysis = $4,
-           practice_focus = $5,
-           recommended_exercise = $6,
-           recommended_duration = $7
-       WHERE id = $8`,
-      [
-        practiceLevelResult.level,
-        authoritativeDuration,
-        transcript,
-        JSON.stringify(aiAnalysisPayload),
-        geminiResult.practiceFocus,
-        geminiResult.recommendedExercise,
-        geminiResult.recommendedDurationMinutes,
-        sessionId,
-      ]
-    );
-
-    // Sync to corsair_entities & audit_logs
-    try {
-      const timestamp = new Date().toISOString();
-      const accountId = "default";
-      const metricEntityId = `metric_${sessionId}`;
-      const metricPayload = {
-        session_id: sessionId,
-        repetitions: finalMetrics.repetitions,
-        pauses: finalMetrics.pauses,
-        prolongations: finalMetrics.prolongations,
-        speech_rate: finalMetrics.speech_rate,
-        practice_level: practiceLevelResult.level,
-        observation: observationText,
-        ai_analysis: aiAnalysisPayload,
-        created_at: timestamp,
-      };
-      await pool.query(
-        `INSERT INTO corsair_entities (id, created_at, updated_at, account_id, entity_id, entity_type, version, data)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-         ON CONFLICT (id) DO UPDATE SET updated_at = $3, data = $8;`,
-        [metricEntityId, timestamp, timestamp, accountId, sessionId, "speech_metric", "1", JSON.stringify(metricPayload)]
-      );
-
-      await pool.query(
-        "INSERT INTO audit_logs (event_type, description) VALUES ($1, $2)",
-        [
-          "WORKFLOW_EXECUTION",
-          JSON.stringify({
-            workflow: "Multi-AI Speech Analysis Pipeline",
-            status: "Success",
+      // Upsert speech_metrics (including blocks and fine-grained counts when columns exist)
+      try {
+        await pool.query(
+          `INSERT INTO speech_metrics (
+             session_id, repetitions, pauses, prolongations, blocks,
+             sound_repetitions, syllable_repetitions, word_repetitions, interjections,
+             speech_rate, model_version, created_at
+           )
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())
+           ON CONFLICT (session_id) DO UPDATE SET 
+             repetitions = EXCLUDED.repetitions,
+             pauses = EXCLUDED.pauses,
+             prolongations = EXCLUDED.prolongations,
+             blocks = EXCLUDED.blocks,
+             sound_repetitions = EXCLUDED.sound_repetitions,
+             syllable_repetitions = EXCLUDED.syllable_repetitions,
+             word_repetitions = EXCLUDED.word_repetitions,
+             interjections = EXCLUDED.interjections,
+             speech_rate = EXCLUDED.speech_rate,
+             model_version = EXCLUDED.model_version,
+             created_at = NOW()`,
+          [
             sessionId,
-            metrics: finalMetrics,
-            practice_level: practiceLevelResult.level,
-            aiAnalysis: aiAnalysisPayload,
-          }),
+            finalMetrics.repetitions,
+            finalMetrics.pauses,
+            finalMetrics.prolongations,
+            finalMetrics.blocks,
+            acousticResult.soundRepetitionsCount || 0,
+            acousticResult.syllableRepetitionsCount || 0,
+            acousticResult.wordRepetitionsCount || 0,
+            acousticResult.interjectionsCount || 0,
+            finalMetrics.speech_rate,
+            acousticResult.modelVersion || "speakease-acoustic-dsp-v2.1",
+          ]
+        );
+      } catch (metricErr: any) {
+        console.warn("speech_metrics fallback:", metricErr.message);
+        await pool.query("DELETE FROM speech_metrics WHERE session_id = $1", [sessionId]);
+        await pool.query(
+          `INSERT INTO speech_metrics (session_id, repetitions, pauses, prolongations, speech_rate, created_at)
+           VALUES ($1, $2, $3, $4, $5, NOW())`,
+          [sessionId, finalMetrics.repetitions, finalMetrics.pauses, finalMetrics.prolongations, finalMetrics.speech_rate]
+        );
+      }
+
+      // Upsert ai_observations
+      try {
+        await pool.query(
+          `INSERT INTO ai_observations (
+             session_id, observation, observation_text, transcript, ai_analysis,
+             practice_focus, recommended_exercise, recommended_duration, patient_feedback,
+             slp_summary, recommendation_reason, ai_model, processing_model,
+             transcription_provider, ai_confidence, created_at
+           )
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, NOW())
+           ON CONFLICT (session_id) DO UPDATE SET 
+             observation = EXCLUDED.observation,
+             observation_text = EXCLUDED.observation_text,
+             transcript = EXCLUDED.transcript,
+             ai_analysis = EXCLUDED.ai_analysis,
+             practice_focus = EXCLUDED.practice_focus,
+             recommended_exercise = EXCLUDED.recommended_exercise,
+             recommended_duration = EXCLUDED.recommended_duration,
+             patient_feedback = EXCLUDED.patient_feedback,
+             slp_summary = EXCLUDED.slp_summary,
+             recommendation_reason = EXCLUDED.recommendation_reason,
+             ai_model = EXCLUDED.ai_model,
+             processing_model = EXCLUDED.processing_model,
+             transcription_provider = EXCLUDED.transcription_provider,
+             ai_confidence = EXCLUDED.ai_confidence,
+             created_at = NOW()`,
+          [
+            sessionId,
+            observationText,
+            observationText,
+            transcript,
+            JSON.stringify(aiAnalysisPayload),
+            geminiResult.practiceFocus,
+            geminiResult.recommendedExercise,
+            geminiResult.recommendedDurationMinutes,
+            geminiResult.patientFeedback,
+            geminiResult.slpSummary,
+            geminiResult.recommendationReason,
+            geminiResult.modelUsed,
+            processingModel,
+            transcriptionProvider,
+            geminiResult.confidence,
+          ]
+        );
+      } catch (obsErr: any) {
+        console.warn("ai_observations fallback:", obsErr.message);
+        await pool.query("DELETE FROM ai_observations WHERE session_id = $1", [sessionId]);
+        await pool.query(
+          `INSERT INTO ai_observations (
+             session_id, observation, observation_text, transcript, ai_analysis,
+             practice_focus, recommended_exercise, recommended_duration, patient_feedback,
+             slp_summary, recommendation_reason, ai_model, processing_model,
+             transcription_provider, ai_confidence, created_at
+           )
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, NOW())`,
+          [
+            sessionId,
+            observationText,
+            observationText,
+            transcript,
+            JSON.stringify(aiAnalysisPayload),
+            geminiResult.practiceFocus,
+            geminiResult.recommendedExercise,
+            geminiResult.recommendedDurationMinutes,
+            geminiResult.patientFeedback,
+            geminiResult.slpSummary,
+            geminiResult.recommendationReason,
+            geminiResult.modelUsed,
+            processingModel,
+            transcriptionProvider,
+            geminiResult.confidence,
+          ]
+        );
+      }
+
+      // Update sessions table
+      await pool.query(
+        `UPDATE sessions 
+         SET review_status = CASE WHEN review_status = 'REVIEWED' THEN review_status ELSE 'READY_FOR_REVIEW' END, 
+             analysis_status = 'completed', 
+             practice_level = $1,
+             analyzed_at = NOW(),
+             duration = COALESCE($2, duration),
+             transcript = $3,
+             ai_analysis = $4,
+             practice_focus = $5,
+             recommended_exercise = $6,
+             recommended_duration = $7
+         WHERE id = $8`,
+        [
+          practiceLevelResult.level,
+          authoritativeDuration,
+          transcript,
+          JSON.stringify(aiAnalysisPayload),
+          geminiResult.practiceFocus,
+          geminiResult.recommendedExercise,
+          geminiResult.recommendedDurationMinutes,
+          sessionId,
         ]
       );
-    } catch (auditErr: any) {
-      console.warn("Corsair sync notice:", auditErr.message);
+
+      persistedViaPool = true;
+
+      // Sync to corsair_entities & audit_logs
+      try {
+        const timestamp = new Date().toISOString();
+        const accountId = "default";
+        const metricEntityId = `metric_${sessionId}`;
+        const metricPayload = {
+          session_id: sessionId,
+          repetitions: finalMetrics.repetitions,
+          pauses: finalMetrics.pauses,
+          prolongations: finalMetrics.prolongations,
+          speech_rate: finalMetrics.speech_rate,
+          practice_level: practiceLevelResult.level,
+          observation: observationText,
+          ai_analysis: aiAnalysisPayload,
+          created_at: timestamp,
+        };
+        await pool.query(
+          `INSERT INTO corsair_entities (id, created_at, updated_at, account_id, entity_id, entity_type, version, data)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+           ON CONFLICT (id) DO UPDATE SET updated_at = $3, data = $8;`,
+          [metricEntityId, timestamp, timestamp, accountId, sessionId, "speech_metric", "1", JSON.stringify(metricPayload)]
+        );
+
+        await pool.query(
+          "INSERT INTO audit_logs (event_type, description) VALUES ($1, $2)",
+          [
+            "WORKFLOW_EXECUTION",
+            JSON.stringify({
+              workflow: "Multi-AI Speech Analysis Pipeline",
+              status: "Success",
+              sessionId,
+              metrics: finalMetrics,
+              practice_level: practiceLevelResult.level,
+              aiAnalysis: aiAnalysisPayload,
+            }),
+          ]
+        );
+      } catch (auditErr: any) {
+        console.warn("Corsair sync notice:", auditErr.message);
+      }
+    } catch (poolPersistErr: any) {
+      console.warn("[STAGE_6_POOL_FALLBACK] Postgres pool persistence failed, falling back to Supabase SDK:", poolPersistErr.message);
     }
-  } else {
+  }
+
+  if (!persistedViaPool) {
     // Supabase JS SDK direct upsert
     await supabase.from("speech_metrics").upsert({
       session_id: sessionId,

@@ -12,10 +12,8 @@ These secrets are strictly processed by backend server routines (`server.ts`, `s
 
 | Variable Name | Required / Optional | Description |
 | :--- | :--- | :--- |
-| `GEMINI_API_KEY` | **Required** | Google Gemini API key for deep speech reasoning, clinical observations, and personalized practice recommendations. |
-| `GNANI_API_KEY` | **Optional** (Has Fallback) | Gnani.ai ASR Voice-to-Text API key. If absent, the pipeline automatically falls back to Gemini speech transcription. |
-| `GROQ_API_KEY` | **Optional** (Has Fallback) | Groq API key for fast language processing and transcript structuring. If absent, the pipeline uses a local deterministic parsing fallback. |
-| `GNANI_API_ENDPOINT`| **Optional** | Custom Gnani ASR endpoint (defaults to `https://asr.gnani.ai/v1/recognize`). |
+| `GEMINI_API_KEY` | **Required** | Google Gemini API key for deep speech reasoning, clinical observations, personalized practice recommendations, and fallback speech transcription. |
+| `GROQ_API_KEY` | **Optional** (Has Fallback) | Groq API key for primary Whisper-large-v3-turbo speech-to-text transcription and fast language structuring. If absent, the pipeline automatically falls back to Gemini speech transcription and local deterministic parsing. |
 
 ---
 
@@ -46,19 +44,20 @@ These public identifiers are used by the Supabase JavaScript client in the brows
 ```
 PATIENT VOICE RECORDING
           ↓
-      GNANI.AI
-  (Voice → Text)
+     GROQ WHISPER
+ (Primary Voice → Text)
+  [Gemini Fallback]
           ↓
-        GROQ
- (Fast Processing)
+     GROQ / FAST
+  (Fast Structuring)
           ↓
-       GEMINI
- (Deep Reasoning)
+        GEMINI
+   (Deep Reasoning)
           ↓
-      SUPABASE
- (Source of Truth)
+       SUPABASE
+  (Source of Truth)
           ↓
-  PATIENT & SLP DASHBOARDS
+   PATIENT & SLP DASHBOARDS
 ```
 
-* **Graceful Fallbacks**: If any 3rd-party provider key (`GNANI_API_KEY`, `GROQ_API_KEY`) is omitted or temporarily unreachable, the built-in fallback engine ensures seamless patient practice without errors.
+* **Graceful Fallbacks**: If `GROQ_API_KEY` is omitted or temporarily unreachable, the built-in Gemini multimodal speech transcription engine and local structuring fallback ensure seamless patient practice without interruption.

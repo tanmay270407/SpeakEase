@@ -1,5 +1,6 @@
 import { GoogleGenAI } from "@google/genai";
 import dotenv from "dotenv";
+import { isSafeValidatedAiFeedback } from "../../lib/practiceFluency";
 dotenv.config({ override: true });
 
 export interface SpeechPatternEvent {
@@ -84,6 +85,9 @@ export interface GeminiSpeechAnalysisResult {
   recommendedExercise: string;
   recommendedDurationMinutes: number;
   patientFeedback: string;
+  positiveObservation?: string;
+  focusArea?: string;
+  nextPracticeSuggestion?: string;
   slpSummary: string;
   recommendationReason: string;
   confidence: number;
@@ -100,24 +104,28 @@ export interface GeminiSpeechAnalysisResult {
   observations: SpeechObservationItem[];
 }
 
-const ai = process.env.GEMINI_API_KEY
-  ? new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY,
-      httpOptions: {
-        headers: {
-          "User-Agent": "aistudio-build",
-        },
-        retryOptions: { attempts: 3 },
+function getGeminiClient(): GoogleGenAI | null {
+  const key = process.env.GEMINI_API_KEY?.trim();
+  if (!key) return null;
+  return new GoogleGenAI({
+    apiKey: key,
+    httpOptions: {
+      headers: {
+        "User-Agent": "aistudio-build",
       },
-    })
-  : null;
+      retryOptions: { attempts: 1 },
+    },
+  });
+}
 
 const GEMINI_ANALYSIS_MODELS = [
-  "gemini-3.1-flash-lite",
-  "gemini-3.8-flash",
-  "gemini-flash-latest",
-  "gemini-3.1-pro-preview",
   "gemini-2.5-flash",
+  "gemini-flash-latest",
+];
+
+const GROQ_FALLBACK_MODELS = [
+  "llama-3.3-70b-versatile",
+  "llama-3.1-8b-instant",
 ];
 
 export function generatePatternEvents(
@@ -258,8 +266,8 @@ export function generatePatternEvents(
     }
   }
 
-  // 4. Possible Blocks
-  const blockCount = counts.blocks ?? (counts.pauses > 3 || counts.repetitions > 2 ? 1 : 0);
+  // 4. Possible Blocks (never inferred from natural pauses)
+  const blockCount = counts.blocks ?? 0;
   if (blockCount > 0) {
     for (let i = 0; i < blockCount; i++) {
       const startSec = Math.min(safeDur - 1, Math.round(0.2 * safeDur + i * 8));
@@ -310,14 +318,25 @@ export async function analyzeSpeechWithGemini(params: {
 }): Promise<GeminiSpeechAnalysisResult> {
   console.log(`[gemini_analysis_started] Gemini deep reasoning initiated (duration: ${params.duration}s, WPM: ${params.speechRate || 0})`);
 
-  const effectiveTranscript = params.groqOutput?.cleaned_transcript || params.transcript || "Speech practice recording";
-  const wordCount = params.groqOutput?.word_count || effectiveTranscript.split(/\s+/).filter(Boolean).length || 0;
+  const realTranscript = (params.groqOutput?.cleaned_transcript || params.transcript || "").trim();
+  const effectiveTranscript = realTranscript || "No spoken words transcribed";
+  const wordCount =
+    typeof params.groqOutput?.word_count === "number" && params.groqOutput.word_count > 0
+      ? params.groqOutput.word_count
+      : realTranscript
+      ? realTranscript.split(/\s+/).filter(Boolean).length
+      : 0;
   const repCount = params.repetitions ?? 0;
   const pauseCount = params.pauses ?? 0;
   const prolCount = params.prolongations ?? 0;
   const blockCount = params.blocks ?? 0;
-  const rateWpm = params.speechRate || 0;
   const durationSec = Math.max(1, params.duration);
+  const rateWpm =
+    params.speechRate && params.speechRate > 0
+      ? params.speechRate
+      : wordCount > 0 && durationSec > 0
+      ? Math.round((wordCount / durationSec) * 60)
+      : 0;
 
   // Strictly map verified acoustic/ML events without fabricating synthetic timestamps
   const patternEvents: SpeechPatternEvent[] = Array.isArray(params.acousticEvents)
@@ -408,34 +427,63 @@ CORE CLINICAL SAFETY RULES:
 10. NEVER claim clinical improvement or regression from a single practice session.
 11. Explicitly distinguish automated model predictions from SLP-confirmed clinical observations.`;
 
-  const prompt = `Analyze this patient practice session across six speech areas:
-- Spoken Transcript: "${effectiveTranscript}"
-- Fast Processing Summary: "${params.groqOutput?.processing_summary || "N/A"}"
-- Audio Duration: ${durationSec} seconds
-- Word Count: ${wordCount}
-- Speech Rate: ${rateWpm} WPM (${wordCount} words over ${durationSec} seconds)
-- Repetitions Detected: ${repCount}
-- Prolongations Detected: ${prolCount}
-- Possible Blocks Detected: ${blockCount}
-- Pauses Detected: ${pauseCount}
-- Breath Analysis Assessed: ${breathPhrasingPayload.assessed}
-- Historical Context: ${params.priorContext || "Initial practice session"}
-${params.exerciseTitle ? `- Completed Routine: ${params.exerciseTitle}` : "- Routine: Free Speech Reading Practice"}
+  const structuredInputJson = JSON.stringify(
+    {
+      currentSessionAnalysis: {
+        transcript: realTranscript || null,
+        durationSec,
+        wordCount,
+        speakingRateWpm: rateWpm,
+        supportedPatterns: {
+          repetitions: repCount,
+          prolongations: prolCount,
+          possibleBlocks: blockCount,
+        },
+        naturalPausesCountNotPenalized: pauseCount,
+        breathPhrasingAssessed: breathPhrasingPayload.assessed,
+      },
+      previousSessionComparison: {
+        hasPriorHistory: historicalPayload.hasHistory,
+        priorSessionCount: historicalPayload.sessionCount,
+        summary: params.priorContext || "Baseline practice session",
+      },
+      exerciseDetails: {
+        completedExercise: params.exerciseTitle || "General Reading Practice",
+        approvedRecommendations: [
+          {
+            name: "Easy Onset & Gentle Voicing",
+            goal: "Gentle vocal onset, reduced initiation tension, soft breath release at phrase starts",
+          },
+          {
+            name: "Prolonged Vowel Phonation",
+            goal: "Continuous airflow, smooth sound transitions, steady breath control",
+          },
+          {
+            name: "Diadochokinetic (DDK) Rate Test",
+            goal: "Rhythmic pacing, unhurried syllable coordination",
+          },
+        ],
+      },
+    },
+    null,
+    2
+  );
 
-AVAILABLE APPROVED EXERCISES TO RECOMMEND:
-1. "Easy Onset & Gentle Voicing" (Best for: vocal tension reduction, smooth phrase initiation, gentle breath support)
-2. "Prolonged Vowel Phonation" (Best for: continuous breath control, steady tone, relaxed vocal tract)
-3. "Diadochokinetic (DDK) Rate Test" (Best for: articulatory coordination, rhythm, rapid motor control)
+  const prompt = `Analyze this patient speech practice session using the structured JSON input below:
+${structuredInputJson}
 
-Return a valid JSON object matching this structure:
+Return a valid JSON object matching this exact structure:
 {
   "sessionSummary": "<1-2 sentence concise summary of pacing and speech flow>",
   "practiceFocus": "<short focus name, e.g. 'Smooth Pacing', 'Gentle Onset', 'Steady Breath Control', 'Rhythmic Phrasing'>",
   "recommendedExercise": "<one of: 'Easy Onset & Gentle Voicing', 'Prolonged Vowel Phonation', 'Diadochokinetic (DDK) Rate Test'>",
   "recommendedDurationMinutes": <2, 3, or 5>,
-  "patientFeedback": "<encouraging, supportive message for the patient>",
+  "positiveObservation": "<1 short encouraging sentence highlighting one positive observation from this session>",
+  "focusArea": "<1 short objective, non-diagnostic sentence identifying one area to focus on based on repetitions, prolongations, possible blocks, or pacing (never penalize natural pauses)>",
+  "nextPracticeSuggestion": "<1 short practical suggestion for the next practice session>",
+  "patientFeedback": "<Combine the 3 parts into 2-3 short, supportive sentences: 1 positive observation + 1 area to focus on + 1 practical suggestion for the next practice. Never penalize normal pauses or provide a medical diagnosis.>",
   "slpSummary": "<objective, cautious observation narrative for the SLP noting speech rate and hesitations without clinical diagnostic claims>",
-  "recommendationReason": "<short explanation why this exercise is recommended>",
+  "recommendationReason": "<1 short sentence explaining how to practice the suggested technique in the next session>",
   "repetitionsExplanation": "<short simple explanation, e.g., 'A possible repetition was detected near the beginning of your sentence.'>",
   "prolongationsExplanation": "<short simple explanation, e.g., 'A possible prolonged sound was detected. Your SLP can help you review this moment.'>",
   "blocksExplanation": "<short simple explanation, e.g., 'A possible interruption in speech flow was detected. Review the recording to understand this moment.'>",
@@ -445,100 +493,8 @@ Return a valid JSON object matching this structure:
   "confidence": 0.88
 }`;
 
-  if (ai) {
-    for (const model of GEMINI_ANALYSIS_MODELS) {
-      try {
-        const response = await ai.models.generateContent({
-          model,
-          contents: prompt,
-          config: {
-            systemInstruction,
-            responseMimeType: "application/json",
-          },
-        });
-
-        const text = response.text;
-        if (text && text.trim().length > 0) {
-          const jsonMatch = text.match(/\{[\s\S]*\}/);
-          const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : text);
-
-          console.log(`[gemini_analysis_completed] Gemini analysis completed via ${model}.`);
-
-          const repetitionsExp = parsed.repetitionsExplanation || (repCount > 0 ? "A possible repetition was detected near the beginning of your sentence." : "No sound or syllable repetitions were observed.");
-          const prolongationsExp = parsed.prolongationsExplanation || (prolCount > 0 ? "A possible prolonged sound was detected. Your SLP can help you review this moment." : "No prolonged sounds were observed during this recording.");
-          const blocksExp = parsed.blocksExplanation || (blockCount > 0 ? "A possible interruption in speech flow was detected. Review the recording to understand this moment." : "No speech blocks or initiation holds were observed.");
-          const rateExp = parsed.speechRateExplanation || `Your speaking rate was ${rateWpm} WPM during this recording (${wordCount} words over ${durationSec} seconds).`;
-          const pausesExp = parsed.pausesExplanation || `${pauseCount} pauses were detected. Some may be natural pauses between phrases.`;
-          const breathExp = breathPhrasingPayload.assessed
-            ? parsed.breathExplanation || "You could practise comfortable breathing and phrasing during your next session."
-            : "Breathing measurements could not be assessed from this recording.";
-
-          return {
-            sessionSummary: parsed.sessionSummary || `Practice session completed with a speaking rate of ${rateWpm} WPM across ${wordCount} words.`,
-            practiceFocus: parsed.practiceFocus || "Smooth Pacing",
-            recommendedExercise: sanitizeExerciseName(parsed.recommendedExercise),
-            recommendedDurationMinutes: Number(parsed.recommendedDurationMinutes) || 3,
-            patientFeedback: parsed.patientFeedback || "Great effort on this practice session. Keeping a steady, relaxed rhythm will support comfortable speech flow.",
-            slpSummary: parsed.slpSummary || `Acoustic speech rate recorded at ${rateWpm} WPM. Observed ${repCount} possible repetitions and ${pauseCount} pauses. Subject to clinical SLP validation.`,
-            recommendationReason: parsed.recommendationReason || "Continuing with gentle onset exercises helps build steady breath support and smooth phrasing.",
-            confidence: typeof parsed.confidence === "number" ? Math.min(0.99, Math.max(0.5, parsed.confidence)) : 0.88,
-            modelUsed: model,
-
-            repetitions: {
-              count: repCount,
-              explanation: repetitionsExp,
-              events: repEvents,
-            },
-            prolongations: {
-              count: prolCount,
-              explanation: prolongationsExp,
-              events: prolEvents,
-            },
-            blocks: {
-              count: blockCount,
-              explanation: blocksExp,
-              flaggedForSlpReview: blockCount > 0,
-              events: blockEvents,
-            },
-            speechRate: {
-              wpm: rateWpm,
-              wordCount,
-              durationSec,
-              explanation: rateExp,
-              pacingLabel: rateWpm < 90 ? "Measured Pace" : rateWpm > 160 ? "Active Pace" : "Steady Pace",
-              comparisonText: historicalPayload.hasHistory ? historicalPayload.explanation : undefined,
-            },
-            pauses: {
-              count: pauseCount,
-              explanation: pausesExp,
-              events: pauseEvents,
-            },
-            breathAndPhrasing: {
-              ...breathPhrasingPayload,
-              explanation: breathExp,
-            },
-            historicalProgress: historicalPayload,
-
-            observations: [
-              { type: "pacing", description: rateExp },
-              { type: "possible_repetition", description: repetitionsExp },
-              { type: "possible_prolongation", description: prolongationsExp },
-              { type: "block", description: blocksExp },
-              { type: "pause", description: pausesExp },
-              { type: "breath", description: breathExp },
-            ],
-          };
-        }
-      } catch (err: any) {
-        console.log(`[gemini_analysis_info] Model ${model} fallback executed:`, err.message || err);
-      }
-    }
-  }
-
-  // Deterministic fallback
-  console.log("[gemini_analysis_completed] Using deterministic clinical analysis engine.");
-  return getDeterministicFallbackAnalysis(
-    effectiveTranscript,
+  const fallbackResult = getDeterministicFallbackAnalysis(
+    realTranscript,
     durationSec,
     wordCount,
     rateWpm,
@@ -553,6 +509,205 @@ Return a valid JSON object matching this structure:
     pauseEvents,
     blockEvents
   );
+
+  const buildParsedResult = (parsed: any, modelLabel: string): GeminiSpeechAnalysisResult => {
+    const repetitionsExp =
+      parsed.repetitionsExplanation ||
+      (repCount > 0
+        ? "A possible repetition was detected near the beginning of your sentence."
+        : "No sound or syllable repetitions were observed.");
+    const prolongationsExp =
+      parsed.prolongationsExplanation ||
+      (prolCount > 0
+        ? "A possible prolonged sound was detected. Your SLP can help you review this moment."
+        : "No prolonged sounds were observed during this recording.");
+    const blocksExp =
+      parsed.blocksExplanation ||
+      (blockCount > 0
+        ? "A possible interruption in speech flow was detected. Review the recording to understand this moment."
+        : "No speech blocks or initiation holds were observed.");
+    const rateExp =
+      parsed.speechRateExplanation ||
+      `Your speaking rate was ${rateWpm} WPM during this recording (${wordCount} words over ${durationSec} seconds).`;
+    const pausesExp =
+      parsed.pausesExplanation ||
+      `${pauseCount} pauses were detected. Some may be natural pauses between phrases.`;
+    const breathExp = breathPhrasingPayload.assessed
+      ? parsed.breathExplanation ||
+        "You could practise comfortable breathing and phrasing during your next session."
+      : "Breathing measurements could not be assessed from this recording.";
+
+    const candidatePositive =
+      typeof parsed.positiveObservation === "string" ? parsed.positiveObservation.trim() : "";
+    const candidateFocus =
+      typeof parsed.focusArea === "string" ? parsed.focusArea.trim() : "";
+    const candidateSuggestion =
+      typeof parsed.nextPracticeSuggestion === "string" ? parsed.nextPracticeSuggestion.trim() : "";
+    const combinedStructured =
+      candidatePositive && candidateFocus && candidateSuggestion
+        ? `${candidatePositive} ${candidateFocus} ${candidateSuggestion}`
+        : "";
+    const rawPatientFeedback =
+      combinedStructured ||
+      (typeof parsed.patientFeedback === "string" ? parsed.patientFeedback.trim() : "");
+
+    const validatedFeedback = isSafeValidatedAiFeedback(rawPatientFeedback)
+      ? rawPatientFeedback
+      : fallbackResult.patientFeedback;
+
+    return {
+      sessionSummary:
+        parsed.sessionSummary ||
+        `Practice session completed with a speaking rate of ${rateWpm} WPM across ${wordCount} words.`,
+      practiceFocus: parsed.practiceFocus || fallbackResult.practiceFocus,
+      recommendedExercise: sanitizeExerciseName(parsed.recommendedExercise || fallbackResult.recommendedExercise),
+      recommendedDurationMinutes: Number(parsed.recommendedDurationMinutes) || 3,
+      patientFeedback: validatedFeedback,
+      positiveObservation: isSafeValidatedAiFeedback(candidatePositive)
+        ? candidatePositive
+        : fallbackResult.positiveObservation,
+      focusArea: isSafeValidatedAiFeedback(candidateFocus)
+        ? candidateFocus
+        : fallbackResult.focusArea,
+      nextPracticeSuggestion: isSafeValidatedAiFeedback(candidateSuggestion)
+        ? candidateSuggestion
+        : fallbackResult.nextPracticeSuggestion,
+      slpSummary:
+        parsed.slpSummary ||
+        `Acoustic speech rate recorded at ${rateWpm} WPM. Observed ${repCount} possible repetitions and ${pauseCount} pauses. Subject to clinical SLP validation.`,
+      recommendationReason:
+        parsed.recommendationReason || fallbackResult.recommendationReason,
+      confidence:
+        typeof parsed.confidence === "number"
+          ? Math.min(0.99, Math.max(0.5, parsed.confidence))
+          : 0.88,
+      modelUsed: modelLabel,
+
+      repetitions: {
+        count: repCount,
+        explanation: repetitionsExp,
+        events: repEvents,
+      },
+      prolongations: {
+        count: prolCount,
+        explanation: prolongationsExp,
+        events: prolEvents,
+      },
+      blocks: {
+        count: blockCount,
+        explanation: blocksExp,
+        flaggedForSlpReview: blockCount > 0,
+        events: blockEvents,
+      },
+      speechRate: {
+        wpm: rateWpm,
+        wordCount,
+        durationSec,
+        explanation: rateExp,
+        pacingLabel:
+          rateWpm < 90 ? "Measured Pace" : rateWpm > 160 ? "Active Pace" : "Steady Pace",
+        comparisonText: historicalPayload.hasHistory ? historicalPayload.explanation : undefined,
+      },
+      pauses: {
+        count: pauseCount,
+        explanation: pausesExp,
+        events: pauseEvents,
+      },
+      breathAndPhrasing: {
+        ...breathPhrasingPayload,
+        explanation: breathExp,
+      },
+      historicalProgress: historicalPayload,
+
+      observations: [
+        { type: "pacing", description: rateExp },
+        { type: "possible_repetition", description: repetitionsExp },
+        { type: "possible_prolongation", description: prolongationsExp },
+        { type: "block", description: blocksExp },
+        { type: "pause", description: pausesExp },
+        { type: "breath", description: breathExp },
+      ],
+    };
+  };
+
+  const geminiClient = getGeminiClient();
+  if (geminiClient) {
+    for (const model of GEMINI_ANALYSIS_MODELS) {
+      try {
+        const response = await geminiClient.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            systemInstruction,
+            responseMimeType: "application/json",
+            thinkingConfig: { thinkingBudget: 0 },
+            abortSignal: AbortSignal.timeout(8000),
+          },
+        });
+
+        const text = response.text;
+        if (text && text.trim().length > 0) {
+          const jsonMatch = text.match(/\{[\s\S]*\}/);
+          const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : text);
+          console.log(`[gemini_analysis_completed] Gemini analysis completed via ${model}.`);
+          return buildParsedResult(parsed, model);
+        }
+      } catch (err: any) {
+        console.log(`[gemini_analysis_info] Model ${model} fallback executed:`, err.message || err);
+      }
+    }
+  }
+
+  // Provider Fallback: If Gemini failed or is unavailable, attempt Groq LLM generation
+  const groqApiKey = process.env.GROQ_API_KEY?.trim();
+  if (groqApiKey) {
+    for (const groqModel of GROQ_FALLBACK_MODELS) {
+      try {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 5000);
+        const groqResponse = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${groqApiKey}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            model: groqModel,
+            messages: [
+              { role: "system", content: systemInstruction },
+              { role: "user", content: prompt },
+            ],
+            temperature: 0.2,
+            response_format: { type: "json_object" },
+          }),
+          signal: controller.signal,
+        });
+        clearTimeout(timeout);
+
+        if (groqResponse.ok) {
+          const groqData = await groqResponse.json();
+          const content = groqData.choices?.[0]?.message?.content;
+          if (content && content.trim().length > 0) {
+            const jsonMatch = content.match(/\{[\s\S]*\}/);
+            const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : content);
+            console.log(`[gemini_analysis_completed] Groq fallback analysis completed via ${groqModel}.`);
+            return buildParsedResult(parsed, `groq:${groqModel}`);
+          }
+        } else {
+          console.log(`[gemini_analysis_info] Groq fallback model ${groqModel} returned HTTP ${groqResponse.status}.`);
+          if (groqResponse.status === 401 || groqResponse.status === 403 || groqResponse.status === 404) {
+            break;
+          }
+        }
+      } catch (groqErr: any) {
+        console.log(`[gemini_analysis_info] Groq fallback model ${groqModel} failed:`, groqErr.message || groqErr);
+      }
+    }
+  }
+
+  // Deterministic fallback when both Gemini and Groq fail
+  console.log("[gemini_analysis_completed] Using deterministic clinical analysis engine.");
+  return fallbackResult;
 }
 
 function sanitizeExerciseName(name?: string): string {
@@ -568,7 +723,7 @@ function sanitizeExerciseName(name?: string): string {
 }
 
 function getDeterministicFallbackAnalysis(
-  transcript: string,
+  _transcript: string,
   durationSec: number,
   wordCount: number,
   rateWpm: number,
@@ -585,20 +740,47 @@ function getDeterministicFallbackAnalysis(
 ): GeminiSpeechAnalysisResult {
   let recommended = "Easy Onset & Gentle Voicing";
   let focus = "Smooth Pacing";
-  let reason = "Your recent practice showed natural pacing. This routine helps maintain comfortable breath flow and gentle vocal onsets.";
 
-  if (repetitions > 1 || prolongations > 0) {
+  const positiveObservation =
+    rateWpm > 0 && wordCount > 0
+      ? `Great job completing your ${durationSec}-second practice session (${wordCount} spoken words at ${rateWpm} WPM).`
+      : `Great job completing your ${durationSec}-second speech practice session.`;
+
+  let focusArea =
+    "Your speech flow was steady with no repetitions, prolongations, or blocks detected.";
+  let nextPracticeSuggestion =
+    "In your next practice, continue using relaxed breath support and natural phrasing.";
+
+  if (blocks > 0) {
     recommended = "Easy Onset & Gentle Voicing";
     focus = "Gentle Vocal Onset";
-    reason = "Taking time to gently ease into each word with soft exhalation helps keep speaking relaxed and fluid.";
-  } else if (pauses >= 4) {
+    focusArea = `One area to focus on is smooth phrase initiation, as ${blocks} possible ${
+      blocks === 1 ? "block was" : "blocks were"
+    } noticed.`;
+    nextPracticeSuggestion =
+      "For your next practice, try Easy Onset & Gentle Voicing by taking a relaxed breath and easing softly into the first sound of each phrase.";
+  } else if (repetitions > 0) {
+    recommended = "Easy Onset & Gentle Voicing";
+    focus = "Gentle Vocal Onset";
+    focusArea = `One area to focus on is gentle sound initiation, with ${repetitions} ${
+      repetitions === 1 ? "repetition" : "repetitions"
+    } observed during your recording.`;
+    nextPracticeSuggestion =
+      "In your next practice, try slowing down slightly on the first word of each sentence using gentle vocal onset.";
+  } else if (prolongations > 0) {
     recommended = "Prolonged Vowel Phonation";
     focus = "Continuous Breath Support";
-    reason = "Practicing sustained vowel sounds helps strengthen steady breath coordination between phrases.";
+    focusArea = `One area to focus on is smooth transitions between sounds, as ${prolongations} prolonged ${
+      prolongations === 1 ? "sound was" : "sounds were"
+    } observed.`;
+    nextPracticeSuggestion =
+      "Try practicing Prolonged Vowel Phonation with steady, continuous airflow as you move from one sound to the next.";
   } else if (rateWpm > 0 && (rateWpm < 90 || rateWpm > 165)) {
     recommended = "Diadochokinetic (DDK) Rate Test";
     focus = "Motor Coordination & Rhythm";
-    reason = "Targeting syllable transitions helps calibrate a comfortable, natural speaking pace.";
+    focusArea = `One area to focus on is maintaining an even, unhurried rhythm around your ${rateWpm} WPM speaking rate.`;
+    nextPracticeSuggestion =
+      "Try pausing naturally between phrases and taking a comfortable breath before starting each new sentence.";
   }
 
   const repExp = repetitions > 0
@@ -617,13 +799,16 @@ function getDeterministicFallbackAnalysis(
     : "Breathing measurements could not be assessed from this recording.";
 
   return {
-    sessionSummary: `Practice recorded at approximately ${rateWpm > 0 ? rateWpm : 105} WPM across ${wordCount} spoken words.`,
+    sessionSummary: `Practice recorded at ${rateWpm} WPM across ${wordCount} spoken words.`,
     practiceFocus: focus,
     recommendedExercise: recommended,
     recommendedDurationMinutes: 3,
-    patientFeedback: "Great effort on this practice session. Keeping a calm breath rhythm will help support comfortable, steady speech.",
+    patientFeedback: `${positiveObservation} ${focusArea} ${nextPracticeSuggestion}`,
+    positiveObservation,
+    focusArea,
+    nextPracticeSuggestion,
     slpSummary: `Acoustic analysis recorded speech rate of ${rateWpm} WPM with ${repetitions} possible repetitions, ${pauses} pauses, and ${blocks} blocks. Automated observation for clinical review.`,
-    recommendationReason: reason,
+    recommendationReason: nextPracticeSuggestion,
     confidence: 0.85,
     modelUsed: "deterministic-engine",
 

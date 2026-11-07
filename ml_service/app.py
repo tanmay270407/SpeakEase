@@ -39,6 +39,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from config import AudioMLConfig, STUTTERING_TARGET_LABELS, AUXILIARY_NON_STUTTERING_LABELS
+from experimental_detector import (
+    get_experimental_model_status,
+    run_experimental_sklearn_prediction,
+    try_load_experimental_sklearn_model,
+)
 from models import TORCH_AVAILABLE
 
 CFG = AudioMLConfig()
@@ -49,6 +54,7 @@ LOADED_MODEL_VERSION = "speakease-acoustic-dsp-v2.1 (wavlm-base-checkpoint-not-l
 
 def try_load_neural_checkpoint() -> None:
     global LOADED_NEURAL_MODEL, LOADED_MODEL_VERSION
+    try_load_experimental_sklearn_model()
     if not TORCH_AVAILABLE:
         return
     if not os.path.isfile(CHECKPOINT_PATH):
@@ -606,12 +612,18 @@ def process_analyze_request_payload(payload: Dict[str, Any]) -> Tuple[int, Dict[
         word_timestamps=payload.get("word_timestamps"),
         target_passage_text=payload.get("target_passage_text"),
     )
+
+    # Run experimental Scikit-learn model separately (never breaks primary pipeline)
+    result["experimental_model"] = run_experimental_sklearn_prediction(
+        audio_bytes=audio_bytes,
+        decoded_16k_samples=samples,
+    )
     return 200, result
 
 
 # Optional FastAPI Binding (when fastapi is installed in the Python environment)
 try:
-    from fastapi import FastAPI, HTTPException, Header, Request
+    from fastapi import FastAPI, File, HTTPException, Header, Request, UploadFile
     from fastapi.responses import JSONResponse
 
     app = FastAPI(
@@ -630,6 +642,7 @@ try:
             "model_version": LOADED_MODEL_VERSION,
             "neural_checkpoint_loaded": LOADED_NEURAL_MODEL is not None,
             "torch_available": TORCH_AVAILABLE,
+            "experimental_model": get_experimental_model_status(),
         }
 
     @app.post("/analyze-audio")
@@ -644,6 +657,25 @@ try:
         body = await request.json()
         status_code, response_dict = process_analyze_request_payload(body)
         return JSONResponse(status_code=status_code, content=response_dict)
+
+    @app.post("/predict")
+    async def predict_experimental_endpoint(
+        file: UploadFile = File(...),
+        x_api_key: Optional[str] = Header(default=None),
+    ) -> JSONResponse:
+        expected_key = os.getenv("SPEAKEASE_API_KEY")
+        if expected_key and x_api_key != expected_key:
+            raise HTTPException(status_code=401, detail="Unauthorized")
+
+        content = await file.read()
+        await file.close()
+        if not content:
+            raise HTTPException(status_code=400, detail="Empty upload")
+
+        exp_res = run_experimental_sklearn_prediction(audio_bytes=content)
+        if exp_res.get("status") == "error":
+            raise HTTPException(status_code=422, detail=exp_res.get("error", "Audio analysis failed"))
+        return JSONResponse(status_code=200, content=exp_res)
 
 except ImportError:
     app = None
@@ -675,6 +707,7 @@ class StdlibInferenceHandler(BaseHTTPRequestHandler):
                     "model_version": LOADED_MODEL_VERSION,
                     "neural_checkpoint_loaded": LOADED_NEURAL_MODEL is not None,
                     "torch_available": TORCH_AVAILABLE,
+                    "experimental_model": get_experimental_model_status(),
                 },
             )
         else:
@@ -752,7 +785,9 @@ if __name__ == "__main__":
                     "model_version": LOADED_MODEL_VERSION,
                     "neural_checkpoint_loaded": LOADED_NEURAL_MODEL is not None,
                     "torch_available": TORCH_AVAILABLE,
+                    "experimental_model": get_experimental_model_status(),
                 },
                 indent=2,
             )
         )
+

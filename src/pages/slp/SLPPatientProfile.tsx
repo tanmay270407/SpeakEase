@@ -11,6 +11,7 @@ import { User, Clock, CheckCircle, FileText, BrainCircuit, MessageSquare, AlertC
 import { formatDuration } from "../../lib/utils";
 import { getExerciseDetailsById, EXERCISE_DETAILS_CATALOG } from "../../data/exerciseDetailsData";
 import { SLPBookSessionModal } from "../../components/slp/SLPBookSessionModal";
+import { SLPSessionReviewDetail } from "../../components/slp/SLPSessionReviewDetail";
 
 export function SLPPatientProfile() {
   const { id } = useParams<{ id: string }>(); // Patient ID
@@ -451,155 +452,21 @@ export function SLPPatientProfile() {
           <p className="text-sm text-slate-500 italic">No practice sessions found for this patient.</p>
         ) : (
           <div className="space-y-6">
-            {sessions.map((session) => {
-              const exerciseTitle = session.exercises?.name || (session.exercise_id ? getExerciseDetailsById(session.exercise_id)?.title || 'Exercise Routine' : 'Practice Session');
-              return (
-              <Card key={session.id} className="overflow-hidden border-slate-200">
-                <CardHeader className="bg-slate-50 border-b border-slate-100 py-4 flex flex-row items-center justify-between">
-                  <div className="space-y-0.5">
-                    <CardTitle className="text-base font-semibold text-slate-900">
-                      {exerciseTitle}
-                    </CardTitle>
-                    <CardDescription className="flex items-center gap-2 text-xs text-slate-500">
-                      <span>{new Date(session.created_at).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</span>
-                      <span>•</span>
-                      <span className="flex items-center gap-1">
-                        <Clock className="w-3.5 h-3.5" />
-                        {formatDuration(session.duration)}
-                      </span>
-                    </CardDescription>
-                  </div>
-                  {session.review_status === 'REVIEWED' ? (
-                    <Badge className="bg-emerald-100 text-emerald-800 font-normal">Reviewed</Badge>
-                  ) : (
-                    <Badge className="bg-amber-100 text-amber-800 font-normal">Needs Review</Badge>
-                  )}
-                </CardHeader>
-                <CardContent className="p-0">
-                  <div className="grid sm:grid-cols-2 divide-y sm:divide-y-0 sm:divide-x divide-slate-100">
-                    
-                    {/* Left Col: Metrics */}
-                    <div className="p-6 space-y-6">
-                      <div>
-                        <h3 className="text-sm font-semibold text-slate-900 mb-3 uppercase tracking-wider flex items-center gap-2">
-                          <Activity className="w-4 h-4 text-slate-500" />
-                          Speech Observations
-                        </h3>
-                        {metrics[session.id] ? (
-                          <div className="space-y-2 text-sm">
-                            <div className="flex justify-between">
-                              <span className="text-slate-600">Possible repetitions:</span>
-                              <span className="font-medium text-slate-900">{metrics[session.id].repetitions}</span>
-                            </div>
-                            <div className="flex justify-between">
-                              <span className="text-slate-600">Pauses:</span>
-                              <span className="font-medium text-slate-900">{metrics[session.id].pauses}</span>
-                            </div>
-                            <div className="flex justify-between">
-                              <span className="text-slate-600">Speech rate:</span>
-                              <span className="font-medium text-slate-900">{metrics[session.id].speech_rate} wpm</span>
-                            </div>
-                          </div>
-                        ) : (
-                          <p className="text-sm text-slate-500 italic">No metrics recorded.</p>
-                        )}
-                      </div>
-
-                      
-    {/* Audio Player Block */}
-    <div className="mb-6">
-      <h3 className="text-sm font-semibold text-slate-900 mb-3 uppercase tracking-wider flex items-center gap-2">
-        <Activity className="w-4 h-4 text-slate-500" />
-        Recording
-      </h3>
-      <AudioPlayer 
-        sessionId={session.id} 
-        initialDuration={session.duration} 
-        onDurationLoaded={(dur) => {
-          const rounded = dur < 1 ? 1 : Math.round(dur);
-          if (session.duration !== rounded) {
-            setSessions(prev => prev.map(s => s.id === session.id ? { ...s, duration: rounded } : s));
-            (supabase.from("sessions") as any).update({ duration: rounded }).eq("id", session.id).then(() => {});
-          }
-        }}
-      />
-    </div>
-    {/* AI Observation Block */}
-  
-                      <div>
-                        <h3 className="text-sm font-semibold text-slate-900 mb-3 uppercase tracking-wider flex items-center gap-2">
-                          <BrainCircuit className="w-4 h-4 text-indigo-500" />
-                          AI Observation
-                        </h3>
-                        {observations[session.id] ? (
-                          <div className="rounded-md bg-indigo-50 border border-indigo-100 p-3 text-sm text-indigo-900 leading-relaxed">
-                            {observations[session.id].observation_text || observations[session.id].observation}
-                          </div>
-                        ) : (
-                          <p className="text-sm text-slate-500 italic">No AI observation available.</p>
-                        )}
-                      </div>
-                    </div>
-
-                    {/* Right Col: Clinician Note */}
-                    <div className="p-6">
-                      <h3 className="text-sm font-semibold text-slate-900 mb-3 uppercase tracking-wider flex items-center gap-2">
-                        <FileText className="w-4 h-4 text-teal-600" />
-                        Clinician Note
-                      </h3>
-                      
-                      {clinicianNotes[session.id] ? (
-                        <div className="rounded-md bg-teal-50 border border-teal-100 p-3 text-sm text-teal-900 leading-relaxed whitespace-pre-wrap">
-                          {clinicianNotes[session.id].note}
-                        </div>
-                      ) : (
-                        <div>
-                          {activeSessionId === session.id ? (
-                            <div className="space-y-3">
-                              <textarea 
-                                className="w-full min-h-[100px] text-sm p-3 border border-slate-300 rounded-md focus:ring-2 focus:ring-teal-500 focus:border-teal-500 outline-none resize-none"
-                                placeholder="Add your clinical note here. This will mark the session as reviewed."
-                                value={newNote}
-                                onChange={(e) => setNewNote(e.target.value)}
-                              />
-                              <div className="flex justify-end gap-2">
-                                <Button 
-                                  variant="outline" 
-                                  size="sm"
-                                  onClick={() => { setActiveSessionId(null); setNewNote(""); }}
-                                  disabled={savingNote}
-                                >
-                                  Cancel
-                                </Button>
-                                <Button 
-                                  size="sm"
-                                  className="bg-teal-600 hover:bg-teal-700 text-white"
-                                  onClick={() => handleSaveNote(session.id)}
-                                  disabled={savingNote || !newNote.trim()}
-                                >
-                                  {savingNote ? "Saving..." : "Save Note"}
-                                </Button>
-                              </div>
-                            </div>
-                          ) : (
-                            <Button 
-                              variant="outline" 
-                              className="w-full border-dashed text-teal-700 border-teal-200 hover:bg-teal-50 hover:border-teal-300"
-                              onClick={() => { setActiveSessionId(session.id); setNewNote(""); }}
-                            >
-                              <MessageSquare className="w-4 h-4 mr-2" />
-                              Add Clinical Note
-                            </Button>
-                          )}
-                        </div>
-                      )}
-                    </div>
-
-                  </div>
-                </CardContent>
-              </Card>
-              );
-            })}
+            {sessions.map((session) => (
+              <SLPSessionReviewDetail
+                key={session.id}
+                session={{
+                  ...session,
+                  profiles: patient,
+                }}
+                slpId={slpId}
+                onStatusChanged={(sessionId, newStatus) => {
+                  setSessions((prev) =>
+                    prev.map((s) => (s.id === sessionId ? { ...s, review_status: newStatus } : s))
+                  );
+                }}
+              />
+            ))}
           </div>
         )}
       </div>

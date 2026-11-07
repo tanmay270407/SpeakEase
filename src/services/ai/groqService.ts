@@ -148,7 +148,7 @@ Return a valid JSON object with this exact structure:
   "processing_summary": "<short 1-sentence objective factual summary of transcript features>"
 }`;
 
-    const candidateModels = ["gemma2-9b-it", "llama-3.3-70b-versatile", "llama-3.1-8b-instant"];
+    const candidateModels = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"];
     let response: Response | null = null;
 
     for (const modelName of candidateModels) {
@@ -175,7 +175,7 @@ Return a valid JSON object with this exact structure:
             temperature: 0.1,
             max_tokens: 350,
           }),
-          signal: AbortSignal.timeout(6000), // 6s fast timeout
+          signal: AbortSignal.timeout(4500),
         });
 
         if (res.ok) {
@@ -183,6 +183,9 @@ Return a valid JSON object with this exact structure:
           break;
         } else {
           console.log(`[groq_processing_info] Groq model '${modelName}' returned status ${res.status}`);
+          if (res.status === 401 || res.status === 403 || res.status === 404) {
+            break;
+          }
         }
       } catch (e) {
         console.log(`[groq_processing_info] Groq request for '${modelName}' failed, trying fallback.`);

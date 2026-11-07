@@ -7,13 +7,21 @@ import { z } from 'zod';
 
 const POOLER_DB_URL = "postgresql://postgres.dbpcjfhrswhphitltpgb:SpeakEase%401234@aws-0-ap-south-1.pooler.supabase.com:6543/postgres";
 const rawDbUrl = process.env.DATABASE_URL;
-const isPlaceholder = !rawDbUrl || rawDbUrl.includes("YOUR_POSTGRES_URL") || rawDbUrl.includes("[YOUR-PASSWORD]") || rawDbUrl.includes("YOUR-PASSWORD");
+const isPlaceholder =
+  !rawDbUrl ||
+  rawDbUrl.includes("YOUR_POSTGRES_URL") ||
+  rawDbUrl.includes("[YOUR-PASSWORD]") ||
+  rawDbUrl.includes("YOUR-PASSWORD") ||
+  rawDbUrl.includes("db.dbpcjfhrswhphitltpgb.supabase.co");
 const dbUrl = isPlaceholder ? POOLER_DB_URL : rawDbUrl;
 
 // Initialize Postgres connection
 const pool = new Pool({ 
   connectionString: dbUrl,
   ssl: { rejectUnauthorized: false }
+});
+pool.on("error", (err) => {
+  console.warn("[corsair pg pool notice]:", err.message);
 });
 
 // Prevent Corsair dev hub polling loop from failing when running in cloud/container environments

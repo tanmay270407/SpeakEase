@@ -1,0 +1,16 @@
+{
+    "model_name": "SpeakEase Experimental Speech Event Detector",
+    "feature_count": 936,
+    "rich_feature_count": 576,
+    "temporal_feature_count": 360,
+    "sample_rate": 16000,
+    "clip_duration_seconds": 3,
+    "label_columns": [
+        "prolongation_present_any",
+        "block_present_any",
+        "sound_repetition_present_any",
+        "word_repetition_present_any",
+        "interjection_present_any"
+    ],
+    "model_type": "StandardScaler + MultiOutputClassifier(LogisticRegression)"
+}

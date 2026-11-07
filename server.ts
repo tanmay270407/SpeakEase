@@ -25,14 +25,30 @@ import {
 const { Pool } = pg;
 const POOLER_DB_URL = "postgresql://postgres.dbpcjfhrswhphitltpgb:SpeakEase%401234@aws-0-ap-south-1.pooler.supabase.com:6543/postgres";
 const rawDbUrl = process.env.DATABASE_URL;
-const isPlaceholder = !rawDbUrl || rawDbUrl.includes("YOUR_POSTGRES_URL") || rawDbUrl.includes("[YOUR-PASSWORD]") || rawDbUrl.includes("YOUR-PASSWORD");
+const isPlaceholder =
+  !rawDbUrl ||
+  rawDbUrl.includes("YOUR_POSTGRES_URL") ||
+  rawDbUrl.includes("[YOUR-PASSWORD]") ||
+  rawDbUrl.includes("YOUR-PASSWORD") ||
+  rawDbUrl.includes("db.dbpcjfhrswhphitltpgb.supabase.co");
 const dbUrl = isPlaceholder ? POOLER_DB_URL : rawDbUrl;
+
+const INIT_SCHEMA_SQL = `
+    CREATE TABLE IF NOT EXISTS session_audio (
+      session_id UUID PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+      audio_data BYTEA NOT NULL,
+      content_type TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );`;
 
 let pool: pg.Pool | null = null;
 try {
   pool = new Pool({
     connectionString: dbUrl,
     ssl: { rejectUnauthorized: false }
+  });
+  pool.on("error", (err) => {
+    console.warn("[pg pool notice]:", err.message);
   });
   pool.query(`
     CREATE TABLE IF NOT EXISTS session_audio (
@@ -227,7 +243,8 @@ try {
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 
-app.use(express.json());
+app.use(express.json({ limit: "30mb" }));
+app.use(express.urlencoded({ extended: true, limit: "30mb" }));
 
 
 
@@ -264,8 +281,11 @@ export function zodToGeminiSchema(zodType: z.ZodTypeAny): any {
   return { type: Type.STRING }; 
 }
 
-// Setup Multer for parsing multipart/form-data (audio uploads)
-const upload = multer({ storage: multer.memoryStorage() });
+// Setup Multer for parsing multipart/form-data (audio uploads up to 30 MB)
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 30 * 1024 * 1024 },
+});
 
 // Configure Gemini
 const ai = process.env.GEMINI_API_KEY ? new GoogleGenAI({ 
@@ -1021,8 +1041,68 @@ app.get("/api/practice/content", async (req, res) => {
   }
 });
 
+// Helper to retrieve saved session audio from Postgres `session_audio` or Supabase Storage `session_audio` bucket
+async function retrieveSavedSessionAudio(
+  supabase: any,
+  userId: string,
+  sessionId: string
+): Promise<{ audioBuffer: Buffer; mimeType: string } | null> {
+  if (pool) {
+    try {
+      const audioRow = await pool.query(
+        "SELECT audio_data, content_type FROM session_audio WHERE session_id = $1",
+        [sessionId]
+      );
+      if (audioRow.rows.length > 0 && audioRow.rows[0].audio_data) {
+        return {
+          audioBuffer: audioRow.rows[0].audio_data,
+          mimeType: audioRow.rows[0].content_type || "audio/webm",
+        };
+      }
+    } catch (dbErr: any) {
+      console.warn(`[retrieveSavedSessionAudio] Postgres query notice for ${sessionId}:`, dbErr.message);
+    }
+  }
+
+  if (supabase && userId) {
+    const candidatePaths = [
+      `${userId}/${sessionId}.webm`,
+      `${userId}/${sessionId}.mp4`,
+      `${userId}/${sessionId}.ogg`,
+      `${userId}/${sessionId}.wav`,
+    ];
+    for (const candidate of candidatePaths) {
+      try {
+        const { data: storageBlob, error: dlErr } = await supabase.storage
+          .from("session_audio")
+          .download(candidate);
+        if (!dlErr && storageBlob) {
+          const ab = await storageBlob.arrayBuffer();
+          const buf = Buffer.from(ab);
+          if (buf.length > 0) {
+            const inferredMime =
+              storageBlob.type ||
+              (candidate.endsWith(".mp4")
+                ? "audio/mp4"
+                : candidate.endsWith(".ogg")
+                ? "audio/ogg"
+                : candidate.endsWith(".wav")
+                ? "audio/wav"
+                : "audio/webm");
+            return { audioBuffer: buf, mimeType: inferredMime };
+          }
+        }
+      } catch (_) {
+        // Try next candidate extension
+      }
+    }
+  }
+
+  return null;
+}
+
 // Multi-AI Speech Analysis Pipeline Orchestration
-// GNANI.AI (Voice-to-Text) -> GROQ (Fast Processing) -> GEMINI (Deep Analysis & Recommendations) -> SUPABASE (Persistence)
+// GROQ WHISPER (Primary STT) / GEMINI (Fallback STT) -> GROQ (Fast Structuring) -> GEMINI (Deep Analysis & Recommendations) -> SUPABASE (Persistence)
 
 app.post("/api/speech/analyze", async (req, res) => {
   let currentSessionId: string | null = null;
@@ -1056,15 +1136,10 @@ app.post("/api/speech/analyze", async (req, res) => {
     let audioBuffer: Buffer | null = null;
     let mimeType = "audio/webm";
 
-    if (pool) {
-      const audioRow = await pool.query(
-        "SELECT audio_data, content_type FROM session_audio WHERE session_id = $1",
-        [sessionId]
-      );
-      if (audioRow.rows.length > 0 && audioRow.rows[0].audio_data) {
-        audioBuffer = audioRow.rows[0].audio_data;
-        mimeType = audioRow.rows[0].content_type || "audio/webm";
-      }
+    const savedAudio = await retrieveSavedSessionAudio(supabase, sessionInfo.user_id, sessionId);
+    if (savedAudio) {
+      audioBuffer = savedAudio.audioBuffer;
+      mimeType = savedAudio.mimeType;
     }
 
     if (!audioBuffer && audioUrl) {
@@ -1107,8 +1182,8 @@ app.post("/api/speech/analyze", async (req, res) => {
         }
       } catch (_) {}
     }
-    return res.status(503).json({
-      error: "Speech analysis is temporarily unavailable.",
+    return res.status(500).json({
+      error: "Speech analysis encountered an error. Your recording is saved and you can retry analysis.",
       details: err.message,
     });
   }
@@ -1174,16 +1249,12 @@ app.post("/api/analyze-speech", upload.single("audio"), async (req, res) => {
     if (req.file && req.file.buffer && req.file.buffer.length > 0) {
       audioBuffer = req.file.buffer;
       mimeType = req.body?.mimeType || req.file.mimetype || "audio/webm";
-    } else if (pool) {
-      // If no file uploaded in this request, retrieve previously saved audio from session_audio
-      console.log(`[analyze-speech] Fetching saved audio for session ${sessionId} from database...`);
-      const audioRow = await pool.query(
-        "SELECT audio_data, content_type FROM session_audio WHERE session_id = $1",
-        [sessionId]
-      );
-      if (audioRow.rows.length > 0 && audioRow.rows[0].audio_data) {
-        audioBuffer = audioRow.rows[0].audio_data;
-        mimeType = audioRow.rows[0].content_type || "audio/webm";
+    } else {
+      console.log(`[analyze-speech] Fetching saved audio for session ${sessionId} from database or storage...`);
+      const savedAudio = await retrieveSavedSessionAudio(supabase, sessionInfo.user_id, sessionId);
+      if (savedAudio) {
+        audioBuffer = savedAudio.audioBuffer;
+        mimeType = savedAudio.mimeType;
       }
     }
 
@@ -1222,8 +1293,8 @@ app.post("/api/analyze-speech", upload.single("audio"), async (req, res) => {
       } catch (_) {}
     }
 
-    return res.status(503).json({
-      error: "Speech analysis is temporarily unavailable.",
+    return res.status(500).json({
+      error: "Speech analysis encountered an error. Your recording is saved and you can retry analysis.",
       details: err.message
     });
   }
@@ -1250,37 +1321,30 @@ app.post("/api/sessions/:sessionId/retry-analysis", async (req, res) => {
     }
 
     if (sessionInfo.user_id !== user.id) {
-      return res.status(403).json({ error: "Forbidden: Not session owner" });
-    }
-
-    if (!pool) {
-      return res.status(503).json({ error: "Database storage not available" });
+      return res.status(401).json({ error: "Forbidden: Not session owner" });
     }
 
     let targetPassageText: string | null = null;
     let passageTitle: string | null = null;
-    try {
-      const metaRow = await pool.query(
-        "SELECT target_passage_text, passage_title FROM sessions WHERE id = $1",
-        [sessionId]
-      );
-      if (metaRow.rows.length > 0) {
-        targetPassageText = metaRow.rows[0].target_passage_text || null;
-        passageTitle = metaRow.rows[0].passage_title || null;
-      }
-    } catch (_) {}
+    if (pool) {
+      try {
+        const metaRow = await pool.query(
+          "SELECT target_passage_text, passage_title FROM sessions WHERE id = $1",
+          [sessionId]
+        );
+        if (metaRow.rows.length > 0) {
+          targetPassageText = metaRow.rows[0].target_passage_text || null;
+          passageTitle = metaRow.rows[0].passage_title || null;
+        }
+      } catch (_) {}
+    }
 
-    const audioRow = await pool.query(
-      "SELECT audio_data, content_type FROM session_audio WHERE session_id = $1",
-      [sessionId]
-    );
-
-    if (audioRow.rows.length === 0 || !audioRow.rows[0].audio_data) {
+    const savedAudio = await retrieveSavedSessionAudio(supabase, sessionInfo.user_id, sessionId);
+    if (!savedAudio || !savedAudio.audioBuffer || savedAudio.audioBuffer.length === 0) {
       return res.status(404).json({ error: "Audio recording could not be found for session." });
     }
 
-    const audioBuffer = audioRow.rows[0].audio_data;
-    const mimeType = audioRow.rows[0].content_type || "audio/webm";
+    const { audioBuffer, mimeType } = savedAudio;
 
     const result = await runSpeechAnalysisPipeline({
       sessionId,
@@ -1310,8 +1374,8 @@ app.post("/api/sessions/:sessionId/retry-analysis", async (req, res) => {
         }
       }
     } catch (_) {}
-    return res.status(503).json({
-      error: "Speech analysis is temporarily unavailable.",
+    return res.status(500).json({
+      error: "Speech analysis encountered an error. Please try again.",
       details: err.message
     });
   }
@@ -1388,7 +1452,7 @@ const handleAnalyzeAudioEndpoint = async (req: express.Request, res: express.Res
     return res.status(200).json(mlResult);
   } catch (err: any) {
     console.error("[/analyze-audio] Inference error:", err);
-    return res.status(503).json({
+    return res.status(500).json({
       processing_status: "error",
       error: err.message || "Audio stammering inference failed.",
     });
@@ -2761,6 +2825,25 @@ RULES:
     console.error("Clinical Assistant error:", err);
     res.status(500).json({ error: "Assistant is temporarily unavailable." });
   }
+});
+
+// Ensure any unmatched /api/* route or middleware error returns JSON instead of falling through to Vite's index.html or Express's HTML error page
+app.use("/api", (req: express.Request, res: express.Response) => {
+  res.status(404).json({
+    error: `API endpoint not found: ${req.method} ${req.originalUrl}`,
+  });
+});
+
+app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (req.originalUrl.startsWith("/api") || req.originalUrl.startsWith("/analyze-audio")) {
+    console.error("[API Middleware Error]:", err?.message || err);
+    const status = err?.status || err?.statusCode || 500;
+    const safeStatus = status === 502 || status === 503 || status === 504 || status === 403 ? 500 : status;
+    return res.status(safeStatus).json({
+      error: err?.message || "Unexpected server error while processing API request.",
+    });
+  }
+  next(err);
 });
 
 // Vite middleware for development

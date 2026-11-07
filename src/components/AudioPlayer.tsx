@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
-import { Play, Pause, AlertCircle, Loader2 } from 'lucide-react';
+import { Play, Pause, AlertCircle, Loader2, Volume2 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { formatDuration } from '../lib/utils';
 import { getAuthoritativeAudioDuration } from '../lib/audioDuration';
@@ -55,7 +55,6 @@ export function AudioPlayer({
     if (!audioRef.current || !audioUrl) return;
 
     if (!segmentRequest) {
-      // If segmentRequest was reset to null, pause audio if active segment was playing
       if (activeSegmentRef.current) {
         audioRef.current.pause();
         activeSegmentRef.current = null;
@@ -67,38 +66,33 @@ export function AudioPlayer({
     const { id, startTimeSec, endTimeSec } = segmentRequest;
 
     if (typeof startTimeSec !== 'number' || isNaN(startTimeSec) || startTimeSec < 0) {
-      console.warn("Invalid segment start timestamp:", startTimeSec);
-      if (onError) onError("Invalid event timestamp for audio replay.");
+      console.warn('Invalid segment start timestamp:', startTimeSec);
+      if (onError) onError('Invalid event timestamp for audio replay.');
       if (onSegmentPlaybackEnd) onSegmentPlaybackEnd(id);
       return;
     }
 
-    const validEnd = typeof endTimeSec === 'number' && !isNaN(endTimeSec) && endTimeSec > startTimeSec
-      ? endTimeSec
-      : startTimeSec + 0.8;
+    const validEnd =
+      typeof endTimeSec === 'number' && !isNaN(endTimeSec) && endTimeSec > startTimeSec
+        ? endTimeSec
+        : startTimeSec + 0.8;
 
-    // Pause current audio before resetting position
     audioRef.current.pause();
-
-    // Set active segment reference BEFORE changing currentTime
     activeSegmentRef.current = { id, startTimeSec, endTimeSec: validEnd };
-
-    // Seek to exact segment start
     audioRef.current.currentTime = startTimeSec;
     setProgress(startTimeSec);
 
-    // Play segment
     audioRef.current
       .play()
       .then(() => {
         setIsPlaying(true);
       })
       .catch((err) => {
-        console.warn("Error playing audio segment:", err);
+        console.warn('Error playing audio segment:', err);
         activeSegmentRef.current = null;
         setIsPlaying(false);
         if (onSegmentPlaybackEnd) onSegmentPlaybackEnd(id);
-        if (onError) onError("Audio segment playback failed.");
+        if (onError) onError('Audio segment playback failed.');
       });
   }, [segmentRequest, audioUrl]);
 
@@ -110,42 +104,46 @@ export function AudioPlayer({
 
   useEffect(() => {
     let isMounted = true;
-    
+
     async function loadAudio() {
       try {
         setLoading(true);
-        const { data: { session } } = await supabase.auth.getSession();
-        if (!session) throw new Error("Not authenticated");
+        const {
+          data: { session },
+        } = await supabase.auth.getSession();
+        if (!session) throw new Error('Not authenticated');
 
         const response = await fetch(`/api/audio/${sessionId}`, {
           headers: {
-            'Authorization': `Bearer ${session.access_token}`
-          }
+            Authorization: `Bearer ${session.access_token}`,
+          },
         });
 
         if (!response.ok) {
           if (response.status === 404) {
-            throw new Error("Audio could not be saved.");
+            throw new Error('Audio could not be saved.');
           }
-          if (response.status === 403) throw new Error("Unauthorized to access this recording");
-          throw new Error("Audio could not be saved.");
+          if (response.status === 403) throw new Error('Unauthorized to access this recording');
+          throw new Error('Audio could not be saved.');
         }
 
         const blob = await response.blob();
         const url = URL.createObjectURL(blob);
-        
+
         if (isMounted) {
           setAudioUrl(url);
-          getAuthoritativeAudioDuration(blob).then((exactDur) => {
-            if (isMounted && exactDur > 0) {
-              setDuration(exactDur);
-              if (onDurationLoaded) {
-                onDurationLoaded(exactDur);
+          getAuthoritativeAudioDuration(blob)
+            .then((exactDur) => {
+              if (isMounted && exactDur > 0) {
+                setDuration(exactDur);
+                if (onDurationLoaded) {
+                  onDurationLoaded(exactDur);
+                }
               }
-            }
-          }).catch((err) => {
-            console.warn("Failed to extract blob duration in player:", err);
-          });
+            })
+            .catch((err) => {
+              console.warn('Failed to extract blob duration in player:', err);
+            });
           setError(null);
         }
       } catch (err: any) {
@@ -174,7 +172,6 @@ export function AudioPlayer({
 
   const togglePlay = () => {
     if (!audioRef.current) return;
-    // Clear active segment if user interacts with full player manually
     if (activeSegmentRef.current) {
       const prevId = activeSegmentRef.current.id;
       activeSegmentRef.current = null;
@@ -185,7 +182,10 @@ export function AudioPlayer({
       audioRef.current.pause();
       setIsPlaying(false);
     } else {
-      audioRef.current.play().then(() => setIsPlaying(true)).catch(() => {});
+      audioRef.current
+        .play()
+        .then(() => setIsPlaying(true))
+        .catch(() => {});
     }
   };
 
@@ -194,7 +194,6 @@ export function AudioPlayer({
     const current = audioRef.current.currentTime;
     setProgress(current);
 
-    // Precise segment end boundary check
     if (activeSegmentRef.current) {
       if (current >= activeSegmentRef.current.endTimeSec) {
         const finishedId = activeSegmentRef.current.id;
@@ -243,18 +242,18 @@ export function AudioPlayer({
 
   if (loading) {
     return (
-      <div className="flex items-center justify-center p-4 border border-slate-200 rounded-md bg-slate-50">
-        <Loader2 className="h-5 w-5 animate-spin text-indigo-600 mr-2" />
-        <span className="text-sm text-slate-500">Loading secure audio...</span>
+      <div className="flex items-center justify-center gap-2.5 p-5 border border-slate-200/80 rounded-2xl bg-white">
+        <Loader2 className="h-4 w-4 animate-spin text-indigo-600" />
+        <span className="text-sm text-slate-500">Loading your recording...</span>
       </div>
     );
   }
 
   if (error) {
     return (
-      <div className="flex items-center p-4 border border-amber-200 rounded-md bg-amber-50">
-        <AlertCircle className="h-5 w-5 text-amber-500 mr-2 flex-shrink-0" />
-        <span className="text-sm text-amber-700">{error}</span>
+      <div className="flex items-center gap-2.5 p-4 border border-amber-200/80 rounded-2xl bg-amber-50/60">
+        <AlertCircle className="h-4 w-4 text-amber-600 flex-shrink-0" />
+        <span className="text-sm text-amber-800">{error}</span>
       </div>
     );
   }
@@ -262,22 +261,27 @@ export function AudioPlayer({
   if (!audioUrl) return null;
 
   return (
-    <div className="flex flex-col gap-3 p-4 border border-slate-200 rounded-md bg-white shadow-sm">
-      <div className="flex items-center justify-between mb-1">
-        <span className="text-sm font-medium text-slate-900">Session Recording</span>
-        <span className="text-xs text-slate-500 font-medium px-2 py-0.5 bg-slate-100 rounded-full">Confidential</span>
+    <div className="p-5 border border-slate-200/80 rounded-2xl bg-white shadow-2xs space-y-3">
+      <div className="flex items-center justify-between text-xs text-slate-500">
+        <div className="flex items-center gap-2 font-medium text-slate-700">
+          <Volume2 className="w-4 h-4 text-indigo-600" />
+          <span>Your Recording</span>
+        </div>
+        <span className="font-mono tabular-nums text-slate-500">
+          {formatDuration(progress)} / {formatDuration(duration)}
+        </span>
       </div>
-      
+
       <div className="flex items-center gap-4">
         <button
           onClick={togglePlay}
-          className="flex-shrink-0 w-10 h-10 flex items-center justify-center rounded-full bg-indigo-600 hover:bg-indigo-700 text-white transition-colors focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2"
-          aria-label={isPlaying ? "Pause recording" : "Play recording"}
+          className="flex-shrink-0 w-11 h-11 flex items-center justify-center rounded-full bg-indigo-600 hover:bg-indigo-700 text-white transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2"
+          aria-label={isPlaying ? 'Pause recording' : 'Play recording'}
         >
-          {isPlaying ? <Pause className="h-5 w-5" /> : <Play className="h-5 w-5 ml-1" />}
+          {isPlaying ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4 ml-0.5" />}
         </button>
-        
-        <div className="flex-1 flex flex-col gap-1">
+
+        <div className="flex-1 flex flex-col justify-center">
           <input
             type="range"
             min={0}
@@ -285,16 +289,12 @@ export function AudioPlayer({
             step={0.1}
             value={progress}
             onChange={handleSeek}
-            className="w-full h-2 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-indigo-600"
+            className="w-full h-1.5 bg-slate-100 rounded-lg appearance-none cursor-pointer accent-indigo-600"
             aria-label="Seek recording"
           />
-          <div className="flex justify-between text-xs text-slate-500 font-medium mt-1">
-            <span>{formatDuration(progress)}</span>
-            <span>{formatDuration(duration)}</span>
-          </div>
         </div>
       </div>
-      
+
       <audio
         ref={audioRef}
         src={audioUrl}
@@ -307,4 +307,3 @@ export function AudioPlayer({
     </div>
   );
 }
-

@@ -24,12 +24,28 @@ AUXILIARY_NON_STUTTERING_LABELS: List[str] = [
 
 ALL_MODEL_LABELS: List[str] = STUTTERING_TARGET_LABELS + AUXILIARY_NON_STUTTERING_LABELS
 
+# Exact 5 Output Labels from model_config.json (Experimental Scikit-learn Model)
+EXPERIMENTAL_LABELS: List[str] = [
+    "prolongation_present_any",
+    "block_present_any",
+    "sound_repetition_present_any",
+    "word_repetition_present_any",
+    "interjection_present_any",
+]
+
 
 @dataclass
 class AudioMLConfig:
     # Candidate Backbones
     primary_backbone: str = "microsoft/wavlm-base-plus"
     baseline_backbone: str = "facebook/wav2vec2-base-960h"
+
+    # Experimental Scikit-learn Model Artifacts
+    experimental_model_filename: str = "speakease_stuttering_model.joblib"
+    experimental_config_filename: str = "model_config.json"
+    experimental_feature_count: int = 936
+    experimental_rich_feature_count: int = 576
+    experimental_temporal_feature_count: int = 360
 
     # Audio Preprocessing Constants (SEP-28k / FluencyBank standard)
     sample_rate: int = 16000
