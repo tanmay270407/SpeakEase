@@ -1,0 +1,15 @@
+# Ignore Python ML Service on Vercel (deployed separately on Railway/Render)
+ml_service/
+checkpoints/
+
+# System & dependencies
+node_modules/
+.git/
+.env
+.env.local
+.DS_Store
+
+# Logs & temp files
+*.log
+tmp/
+coverage/
