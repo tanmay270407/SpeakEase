@@ -1,27 +1,31 @@
 """
-SpeakEase Audio-Based Stammering Detection Inference API (`POST /analyze-audio`)
+SpeakEase Direct Audio-Based Speech & Stammering Analysis API (`POST /analyze-audio`)
+
+Pipeline (No Speech-to-Text / No Transcript Dependency):
+  Raw Audio -> FFmpeg 16kHz Mono PCM -> Direct Acoustic & Temporal Feature Extraction
+            -> Existing Compatible ML Model (Scikit-learn 936-feature model / WavLM if loaded)
+            -> Structured Audio Analysis Results
 
 Exposes:
-- `GET /health`: Service readiness, loaded neural checkpoint status, and model version.
-- `POST /analyze-audio`: Accepts authorized audio recording and returns:
+- `GET /health`: Service readiness, neural/sklearn model load status, and model version.
+- `POST /analyze-audio`: Accepts authorized audio recording (JSON `audio_base64` or `multipart/form-data` audio file) and returns:
   - `processing_status`: "completed" | "insufficient_evidence" | "error"
-  - `model_version`: Active WavLM / wav2vec 2.0 checkpoint + Acoustic DSP version
-  - `neural_checkpoint_loaded`: bool
-  - `timestamps_supported`: bool
-  - `timestamp_granularity`: "acoustic_frame_10ms" | "window_3s" | "none"
-  - `stuttering_events`: Multi-label detections across:
-      * sound_repetition
-      * syllable_repetition
-      * word_repetition
-      * prolongation
-      * possible_block
-  - `non_stuttering_events`: Kept strictly separate:
-      * interjection
-      * natural_pause
+  - `pipeline_mode`: "direct_audio"
+  - `transcript_required`: False
+  - `audio_duration_sec`: float
+  - `pause_metrics`: Silence & pause measurements + frequency
+  - `speech_timing`: Speech continuity, segment rhythm, and acoustic syllable-nuclei pacing
+  - `speech_timing_observations`: Objective factual timing observations
+  - `spectral_features`: RMS energy, ZCR, spectral flux, SNR, optional librosa spectral stats
+  - `stuttering_events`: Acoustic detections across sound_repetition, syllable_repetition, prolongation, possible_block
+  - `non_stuttering_events`: Natural pauses kept strictly separate from stuttering events
+  - `model_prediction`: Predictions from compatible audio-only ML model (only when supported/loaded)
+  - `confidence_available`: bool (True only if genuinely calibrated confidence is available)
+  - `confidence_score`: Optional[float] (None when uncalibrated)
   - `audio_quality_warnings`: List of SNR, clipping, or duration warnings
   - `acoustic_metrics`: Verified 16kHz signal parameters
 
-Supports running via FastAPI/Uvicorn (`uvicorn app:app --port 8001`),
+Supports running via FastAPI/Uvicorn (`uvicorn app:app --host 0.0.0.0 --port ${PORT:-8001}`),
 built-in standard-library HTTP server (`python3 app.py --serve --port 8001`),
 or direct CLI pipe (`python3 app.py --cli-stdin`) when Node.js invokes it locally.
 """
@@ -49,7 +53,7 @@ from models import TORCH_AVAILABLE
 CFG = AudioMLConfig()
 CHECKPOINT_PATH = os.environ.get("STAMMERING_MODEL_CHECKPOINT", "./checkpoints/best_wavlm_sep28k.pt")
 LOADED_NEURAL_MODEL = None
-LOADED_MODEL_VERSION = "speakease-acoustic-dsp-v2.1 (wavlm-base-checkpoint-not-loaded)"
+LOADED_MODEL_VERSION = "speakease-direct-audio-dsp-v2.2 (wavlm-checkpoint-not-loaded)"
 
 
 def try_load_neural_checkpoint() -> None:
@@ -69,15 +73,16 @@ def try_load_neural_checkpoint() -> None:
         model.load_state_dict(ckpt["model_state_dict"])
         model.eval()
         LOADED_NEURAL_MODEL = model
-        LOADED_MODEL_VERSION = f"{backbone}-sep28k-v1+acoustic-dsp-v2.1"
+        LOADED_MODEL_VERSION = f"{backbone}-sep28k-v1+direct-audio-dsp-v2.2"
     except Exception as exc:
         sys.stderr.write(f"[ml_service] Could not load neural checkpoint '{CHECKPOINT_PATH}': {exc}\n")
 
 
 def decode_audio_to_16khz_pcm(audio_bytes: bytes) -> Tuple[Optional[List[float]], str]:
     """
-    Decodes compressed audio (WebM/Opus, MP4/AAC, WAV, OGG) into 16kHz mono float32 samples [-1.0, 1.0]
-    using system `ffmpeg`. Never fabricates samples if decoding fails.
+    Decodes compressed or uncompressed audio (WebM/Opus, MP4/AAC, WAV, OGG) into
+    16kHz mono float32 samples [-1.0, 1.0] using system `ffmpeg`.
+    Never fabricates samples if decoding fails.
     """
     if not audio_bytes or len(audio_bytes) < 64:
         return None, "Audio payload is empty or truncated (< 64 bytes)."
@@ -101,7 +106,7 @@ def decode_audio_to_16khz_pcm(audio_bytes: bytes) -> Tuple[Optional[List[float]]
             input=audio_bytes,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            timeout=12,
+            timeout=15,
             check=False,
         )
         if proc.returncode != 0 or not proc.stdout or len(proc.stdout) < 320:
@@ -117,20 +122,43 @@ def decode_audio_to_16khz_pcm(audio_bytes: bytes) -> Tuple[Optional[List[float]]
         return None, f"Exception while decoding audio: {exc}"
 
 
-def analyze_16khz_pcm_signal(
-    samples: List[float],
-    transcript: str = "",
-    word_timestamps: Optional[List[Dict[str, Any]]] = None,
-    target_passage_text: Optional[str] = None,
-) -> Dict[str, Any]:
+def _extract_optional_librosa_spectral(samples: List[float], sr: int) -> Optional[Dict[str, Optional[float]]]:
     """
-    Performs frame-level (20ms window, 10ms hop) acoustic signal analysis and hybrid alignment:
-    - Computes RMS envelope, Zero-Crossing Rate (ZCR), and frame-to-frame spectral/energy flux.
-    - Separates natural pauses and interjections from the 5 core stuttering classes.
-    - Enforces strict clinical safety rules:
-      * Silence alone is never classified as a speech block.
-      * Natural pauses between phrases are categorized under `non_stuttering_events`.
-      * Insufficient audio quality or duration returns `processing_status = "insufficient_evidence"`.
+    Extracts additional spectral centroid, bandwidth, and rolloff statistics when
+    numpy + librosa are available in the Python runtime (e.g., Railway ML container).
+    Returns None cleanly if optional packages are absent.
+    """
+    try:
+        import numpy as np
+        import librosa
+
+        y = np.asarray(samples, dtype=np.float32)
+        if len(y) < 1024:
+            return None
+        centroid = librosa.feature.spectral_centroid(y=y, sr=sr, n_fft=1024, hop_length=256)
+        bandwidth = librosa.feature.spectral_bandwidth(y=y, sr=sr, n_fft=1024, hop_length=256)
+        rolloff = librosa.feature.spectral_rolloff(y=y, sr=sr, n_fft=1024, hop_length=256)
+        return {
+            "spectral_centroid_hz_mean": round(float(np.mean(centroid)), 1),
+            "spectral_bandwidth_hz_mean": round(float(np.mean(bandwidth)), 1),
+            "spectral_rolloff_hz_mean": round(float(np.mean(rolloff)), 1),
+        }
+    except Exception:
+        return None
+
+
+def analyze_16khz_pcm_signal(samples: List[float]) -> Dict[str, Any]:
+    """
+    Performs direct frame-level (20ms window, 10ms hop) acoustic and temporal analysis
+    directly from 16kHz mono PCM samples — ZERO transcript or STT dependency.
+
+    Extracts:
+    - Speech duration & voicing breakdown
+    - Silence & pause duration + pause frequency
+    - Speech continuity, segment rhythm, and acoustic syllable-nuclei pacing
+    - Spectral & acoustic features (RMS energy, ZCR, spectral flux, SNR, clipping)
+    - Acoustic pattern candidates: sound_repetition, syllable_repetition, prolongation, possible_block
+    - Natural pauses kept strictly separate in `non_stuttering_events`
     """
     sr = CFG.sample_rate
     num_samples = len(samples)
@@ -140,23 +168,70 @@ def analyze_16khz_pcm_signal(
     frame_hop = 160   # 10ms hop (100 frames/sec)
     frame_dt = frame_hop / float(sr)
 
+    empty_counts = {k: 0 for k in STUTTERING_TARGET_LABELS + AUXILIARY_NON_STUTTERING_LABELS}
+
     if num_samples < frame_size * 5:
         return {
             "processing_status": "insufficient_evidence",
+            "pipeline_mode": "direct_audio",
+            "transcript_required": False,
             "model_version": LOADED_MODEL_VERSION,
             "neural_checkpoint_loaded": LOADED_NEURAL_MODEL is not None,
             "timestamps_supported": False,
             "timestamp_granularity": "none",
+            "audio_duration_sec": round(total_duration_sec, 2),
+            "confidence_available": False,
+            "confidence_score": None,
+            "confidence_note": "Recording duration is too brief for acoustic analysis.",
             "insufficient_evidence_reason": "Recording duration is under 0.1 seconds.",
             "audio_quality_warnings": ["Recording is too brief for acoustic analysis."],
             "stuttering_events": [],
             "non_stuttering_events": [],
-            "counts": {k: 0 for k in STUTTERING_TARGET_LABELS + AUXILIARY_NON_STUTTERING_LABELS},
+            "detected_acoustic_patterns": [],
+            "counts": empty_counts,
+            "pause_metrics": {
+                "pause_count": 0,
+                "total_pause_duration_sec": 0.0,
+                "mean_pause_duration_sec": 0.0,
+                "max_pause_duration_sec": 0.0,
+                "pause_frequency_per_min": 0.0,
+            },
+            "speech_timing": {
+                "active_speech_duration_sec": 0.0,
+                "silent_duration_sec": round(total_duration_sec, 2),
+                "speech_ratio_percent": 0.0,
+                "speech_segments_count": 0,
+                "mean_speech_segment_duration_sec": 0.0,
+                "longest_continuous_speech_sec": 0.0,
+                "speech_continuity_ratio": 0.0,
+                "speech_segment_duration_cv": 0.0,
+                "acoustic_syllable_nuclei_count": 0,
+                "estimated_syllable_rate_per_sec": 0.0,
+            },
+            "speech_timing_observations": [
+                "Recording duration is under 0.1 seconds; speech timing cannot be assessed."
+            ],
+            "spectral_features": {
+                "rms_energy_mean": 0.0,
+                "rms_energy_std": 0.0,
+                "rms_energy_peak": 0.0,
+                "zcr_mean": 0.0,
+                "zcr_std": 0.0,
+                "spectral_flux_mean": 0.0,
+                "snr_db": 0.0,
+                "voiced_ratio_percent": 0,
+                "energy_stability_percent": 0,
+                "clipped_frames": 0,
+            },
             "acoustic_metrics": {
                 "total_duration_sec": round(total_duration_sec, 2),
                 "active_speech_duration_sec": 0.0,
+                "silent_duration_sec": round(total_duration_sec, 2),
+                "voiced_duration_sec": 0.0,
+                "unvoiced_duration_sec": 0.0,
                 "snr_db": 0.0,
                 "voiced_ratio_percent": 0,
+                "clipped_frames": 0,
             },
         }
 
@@ -229,7 +304,26 @@ def analyze_16khz_pcm_signal(
     voiced_sec = voiced_frames * frame_dt
     unvoiced_sec = unvoiced_frames * frame_dt
     silent_sec = max(0.0, total_duration_sec - active_speech_sec)
+    speech_ratio_pct = round((active_speech_sec / total_duration_sec) * 100.0, 1) if total_duration_sec > 0 else 0.0
     voiced_ratio_pct = int(round((voiced_sec / active_speech_sec) * 100)) if active_speech_sec > 0 else 0
+
+    # Spectral summary statistics across frames
+    rms_mean = sum(frame_rms) / float(num_frames)
+    rms_var = sum((r - rms_mean) ** 2 for r in frame_rms) / float(num_frames)
+    rms_std = math.sqrt(max(0.0, rms_var))
+    zcr_mean = sum(frame_zcr) / float(num_frames)
+    zcr_var = sum((z - zcr_mean) ** 2 for z in frame_zcr) / float(num_frames)
+    zcr_std = math.sqrt(max(0.0, zcr_var))
+    flux_mean = sum(frame_flux) / float(num_frames)
+
+    if voiced_frames > 0:
+        voiced_rms_vals = [frame_rms[idx] for idx in range(num_frames) if frame_state[idx] == 1]
+        v_mean = sum(voiced_rms_vals) / float(len(voiced_rms_vals))
+        v_std = math.sqrt(sum((r - v_mean) ** 2 for r in voiced_rms_vals) / float(len(voiced_rms_vals)))
+        cv_pct = min(60.0, (v_std / max(1e-5, v_mean)) * 100.0)
+        energy_stability_pct = int(round(max(40.0, min(100.0, 100.0 - cv_pct))))
+    else:
+        energy_stability_pct = 0
 
     # Audio Quality Warnings & Insufficient Evidence Check
     warnings: List[str] = []
@@ -247,24 +341,10 @@ def analyze_16khz_pcm_signal(
     stuttering_events: List[Dict[str, Any]] = []
     non_stuttering_events: List[Dict[str, Any]] = []
 
-    words_clean = [w for w in (transcript or "").strip().split() if w]
-
-    def find_word_at_time(t_sec: float) -> Optional[str]:
-        if word_timestamps:
-            for wt in word_timestamps:
-                w_start = float(wt.get("start", 0.0))
-                w_end = float(wt.get("end", w_start + 0.3))
-                if (w_start - 0.25) <= t_sec <= (w_end + 0.25):
-                    return str(wt.get("word", "")).strip()
-        if words_clean and total_duration_sec > 0:
-            idx = min(len(words_clean) - 1, max(0, int((t_sec / total_duration_sec) * len(words_clean))))
-            return words_clean[idx]
-        return None
-
     # -------------------------------------------------------------------------
     # 1. ACOUSTIC PULSE / BURST REPETITION DETECTION (Sound & Syllable Repetitions)
-    # Looks for 2 to 5 rapid energy bursts (40ms-240ms each) separated by short
-    # dips (20ms-130ms) prior to or during word articulation.
+    # Looks for 2+ rapid energy bursts (40ms-250ms each) separated by short
+    # dips (20ms-120ms) with consistent ZCR envelope. Purely signal-based.
     # -------------------------------------------------------------------------
     bursts: List[Tuple[int, int, float, float]] = []  # (start_frame, end_frame, mean_rms, mean_zcr)
     b_start = -1
@@ -284,18 +364,17 @@ def analyze_16khz_pcm_signal(
 
     idx_b = 0
     while idx_b < len(bursts) - 1:
-        s1, e1, rms1, zcr1 = bursts[idx_b]
+        s1, e1, _rms1, zcr1 = bursts[idx_b]
         dur1 = (e1 - s1) * frame_dt
         if 0.04 <= dur1 <= 0.25:
             chain = [bursts[idx_b]]
             k = idx_b + 1
             while k < len(bursts):
-                sk, ek, rmsk, zcrk = bursts[k]
+                sk, ek, _rmsk, zcrk = bursts[k]
                 prev_e = chain[-1][1]
                 gap_sec = (sk - prev_e) * frame_dt
                 durk = (ek - sk) * frame_dt
                 zcr_diff = abs(zcrk - zcr1)
-                # Rapid micro-gap (20ms - 120ms) and similar spectral ZCR profile
                 if 0.02 <= gap_sec <= 0.12 and 0.04 <= durk <= 0.28 and zcr_diff <= 0.14:
                     chain.append(bursts[k])
                     k += 1
@@ -308,7 +387,6 @@ def analyze_16khz_pcm_signal(
                 ev_dur = round(ev_end - ev_start, 2)
                 avg_burst_dur = sum((c[1] - c[0]) * frame_dt for c in chain) / len(chain)
                 rep_type = "sound_repetition" if avg_burst_dur < 0.14 else "syllable_repetition"
-                word_hint = find_word_at_time(ev_start)
                 conf = round(min(0.86, 0.62 + 0.08 * (len(chain) - 1)), 2)
 
                 stuttering_events.append(
@@ -319,14 +397,14 @@ def analyze_16khz_pcm_signal(
                         "start_time_sec": ev_start,
                         "end_time_sec": ev_end,
                         "duration_sec": ev_dur,
-                        "word": word_hint,
+                        "word": None,
                         "confidence": conf,
                         "evidence_source": "acoustic_burst_envelope",
                         "evidence": (
                             f"{len(chain)} rapid acoustic energy bursts (avg {avg_burst_dur*1000:.0f}ms burst, "
                             f"consistent ZCR envelope) detected between {ev_start}s and {ev_end}s."
                         ),
-                        "uncertainty": "model_prediction_unconfirmed",
+                        "uncertainty": "acoustic_indicator_unconfirmed",
                         "requires_slp_review": conf < 0.75,
                     }
                 )
@@ -336,8 +414,7 @@ def analyze_16khz_pcm_signal(
 
     # -------------------------------------------------------------------------
     # 2. PROLONGATION DETECTION (Sustained Voiced Vowel/Continuant OR Fricative)
-    # Requires sustained phonation >= 0.48s WITH low frame-to-frame flux
-    # (so normal multi-syllable words with changing formants/energy are not false-flagged).
+    # Requires sustained phonation >= 0.48s WITH low frame-to-frame flux.
     # -------------------------------------------------------------------------
     run_start = -1
     run_type = 0
@@ -351,16 +428,13 @@ def analyze_16khz_pcm_signal(
             if run_start >= 0:
                 run_frames = i - run_start
                 run_dur = run_frames * frame_dt
-                # Check stability (low flux indicates a single held phoneme rather than rapid syllables)
                 if run_frames >= 48:  # >= 0.48s
                     mean_flux = sum(frame_flux[run_start:i]) / run_frames
                     mean_rms_run = sum(frame_rms[run_start:i]) / run_frames
                     rel_flux = mean_flux / max(1e-4, mean_rms_run)
-                    # A held vowel or held fricative has steady energy/ZCR (rel_flux < 0.24) or duration >= 0.85s
                     if rel_flux < 0.24 or run_dur >= 0.85:
                         ev_start = round(run_start * frame_dt, 2)
                         ev_end = round(i * frame_dt, 2)
-                        word_hint = find_word_at_time(ev_start)
                         phoneme_kind = "voiced phoneme" if run_type == 1 else "fricative/sibilant sound"
                         conf = round(min(0.88, 0.64 + min(0.22, (run_dur - 0.45) * 0.3)), 2)
 
@@ -372,14 +446,14 @@ def analyze_16khz_pcm_signal(
                                 "start_time_sec": ev_start,
                                 "end_time_sec": ev_end,
                                 "duration_sec": round(run_dur, 2),
-                                "word": word_hint,
+                                "word": None,
                                 "confidence": conf,
                                 "evidence_source": "acoustic_spectral_stability",
                                 "evidence": (
                                     f"Sustained {phoneme_kind} held for {run_dur:.2f}s with stable acoustic envelope "
                                     f"(relative flux {rel_flux:.2f})."
                                 ),
-                                "uncertainty": "model_prediction_unconfirmed",
+                                "uncertainty": "acoustic_indicator_unconfirmed",
                                 "requires_slp_review": conf < 0.75,
                             }
                         )
@@ -389,11 +463,9 @@ def analyze_16khz_pcm_signal(
     # -------------------------------------------------------------------------
     # 3. SILENT INTERVALS: SEPARATING NATURAL PAUSES FROM POSSIBLE SPEECH BLOCKS
     # Safety Rule: Silence alone is NEVER proof of a speech block.
-    # A candidate `possible_block` requires an intra-phrase silent hold (>= 0.65s)
-    # paired with a sharp post-silence release burst (>= 1.8x threshold) or abrupt
-    # pre-silence glottal stop, and is ALWAYS marked as uncertain / requiring SLP review.
     # -------------------------------------------------------------------------
     sil_start = -1
+    natural_pause_durations: List[float] = []
     for i in range(num_frames + 1):
         is_sil = (i < num_frames) and (smoothed_state[i] == 0)
         if is_sil:
@@ -410,16 +482,17 @@ def analyze_16khz_pcm_signal(
                     ev_start = round(sil_start * frame_dt, 2)
                     ev_end = round(i * frame_dt, 2)
 
-                    # Measure release burst energy in the first 80ms after silence ends
                     post_window = frame_rms[i : min(num_frames, i + 8)]
                     post_peak_rms = max(post_window) if post_window else 0.0
                     pre_window = frame_rms[max(0, sil_start - 8) : sil_start]
                     pre_peak_rms = max(pre_window) if pre_window else 0.0
 
-                    has_release_burst = post_peak_rms >= (speech_thresh * 2.1) and pre_peak_rms >= (speech_thresh * 1.4)
+                    has_release_burst = (
+                        post_peak_rms >= (speech_thresh * 2.1)
+                        and pre_peak_rms >= (speech_thresh * 1.4)
+                    )
 
                     if sil_dur >= 0.65 and has_release_burst:
-                        word_hint = find_word_at_time(ev_end)
                         conf = round(min(0.76, 0.58 + min(0.16, (sil_dur - 0.65) * 0.15)), 2)
                         stuttering_events.append(
                             {
@@ -429,7 +502,7 @@ def analyze_16khz_pcm_signal(
                                 "start_time_sec": ev_start,
                                 "end_time_sec": ev_end,
                                 "duration_sec": round(sil_dur, 2),
-                                "word": word_hint,
+                                "word": None,
                                 "confidence": conf,
                                 "evidence_source": "acoustic_hold_and_release_burst",
                                 "evidence": (
@@ -444,7 +517,7 @@ def analyze_16khz_pcm_signal(
                             }
                         )
                     else:
-                        # Classify as a Natural / Phrase Pause (kept separate from stuttering)
+                        natural_pause_durations.append(round(sil_dur, 2))
                         non_stuttering_events.append(
                             {
                                 "id": f"pause_{len(non_stuttering_events) + 1}",
@@ -461,87 +534,115 @@ def analyze_16khz_pcm_signal(
                 sil_start = -1
 
     # -------------------------------------------------------------------------
-    # 4. TRANSCRIPT & WORD-TIMESTAMP ALIGNMENT (Whole-Word Repetitions & Interjections)
+    # 4. SPEECH TIMING, RHYTHM, CONTINUITY & ACOUSTIC SYLLABLE-NUCLEI PACING
+    # Purely signal-based: groups active speech segments separated by >=200ms silences
+    # and detects smoothed RMS energy peaks for acoustic rhythm estimation.
     # -------------------------------------------------------------------------
-    interjection_set = {"um", "uh", "er", "ah", "umm", "uhh", "hmm"}
-    if words_clean:
-        for idx, raw_w in enumerate(words_clean):
-            norm_w = "".join(ch for ch in raw_w.lower() if ch.isalnum() or ch == "-")
-            if not norm_w:
-                continue
+    # Bridge micro-silences shorter than 200ms (20 frames) to measure phrase-level speech continuity
+    phrase_active = [smoothed_state[i] > 0 for i in range(num_frames)]
+    gap_start = -1
+    for i in range(num_frames):
+        if not phrase_active[i]:
+            if gap_start < 0:
+                gap_start = i
+        else:
+            if gap_start >= 0 and (i - gap_start) < 20 and gap_start > 0:
+                for g in range(gap_start, i):
+                    phrase_active[g] = True
+            gap_start = -1
 
-            # Approximate or exact word timestamp
-            if word_timestamps and idx < len(word_timestamps):
-                w_start = round(float(word_timestamps[idx].get("start", 0.0)), 2)
-                w_end = round(float(word_timestamps[idx].get("end", w_start + 0.35)), 2)
-            else:
-                ratio = idx / float(max(1, len(words_clean)))
-                w_start = round(ratio * total_duration_sec, 2)
-                w_end = round(min(total_duration_sec, w_start + 0.45), 2)
+    speech_segment_durations: List[float] = []
+    seg_start = -1
+    for i in range(num_frames + 1):
+        is_seg = (i < num_frames) and phrase_active[i]
+        if is_seg:
+            if seg_start < 0:
+                seg_start = i
+        else:
+            if seg_start >= 0:
+                seg_len = i - seg_start
+                if seg_len >= 8:  # >= 80ms speech segment
+                    speech_segment_durations.append(round(seg_len * frame_dt, 2))
+                seg_start = -1
 
-            # Separate Interjections from Stuttering Events
-            if norm_w.replace("-", "") in interjection_set:
-                non_stuttering_events.append(
-                    {
-                        "id": f"interj_{len(non_stuttering_events) + 1}",
-                        "event_type": "interjection",
-                        "category": "interjection",
-                        "start_time_sec": w_start,
-                        "end_time_sec": w_end,
-                        "duration_sec": round(max(0.15, w_end - w_start), 2),
-                        "word": raw_w,
-                        "confidence": 0.88,
-                        "evidence_source": "transcript_alignment",
-                        "evidence": f"Spoken filler/interjection ('{raw_w}') kept separate from stuttering counts.",
-                    }
-                )
-                continue
+    speech_segments_count = len(speech_segment_durations)
+    mean_speech_seg_dur = (
+        round(sum(speech_segment_durations) / float(speech_segments_count), 2)
+        if speech_segments_count > 0
+        else 0.0
+    )
+    longest_speech_sec = max(speech_segment_durations) if speech_segment_durations else 0.0
+    if speech_segments_count > 1 and mean_speech_seg_dur > 0:
+        seg_var = sum((d - mean_speech_seg_dur) ** 2 for d in speech_segment_durations) / float(speech_segments_count)
+        speech_seg_cv = round(math.sqrt(max(0.0, seg_var)) / mean_speech_seg_dur, 2)
+    else:
+        speech_seg_cv = 0.0
 
-            # Whole-word repetition (e.g. "the the", "I I")
-            if idx < len(words_clean) - 1:
-                next_norm = "".join(ch for ch in words_clean[idx + 1].lower() if ch.isalnum() or ch == "-")
-                if norm_w == next_norm and norm_w not in interjection_set:
-                    stuttering_events.append(
-                        {
-                            "id": f"wrep_{len(stuttering_events) + 1}",
-                            "event_type": "word_repetition",
-                            "category": "repetition",
-                            "start_time_sec": w_start,
-                            "end_time_sec": round(min(total_duration_sec, w_end + 0.45), 2),
-                            "duration_sec": round(max(0.3, (w_end + 0.45) - w_start), 2),
-                            "word": raw_w,
-                            "confidence": 0.90,
-                            "evidence_source": "hybrid_audio_stt",
-                            "evidence": f"Sequential whole-word repetition ('{raw_w} {words_clean[idx + 1]}') in spoken transcript.",
-                            "uncertainty": "model_prediction_unconfirmed",
-                            "requires_slp_review": False,
-                        }
-                    )
+    continuity_ratio = (
+        round(min(1.0, longest_speech_sec / max(0.01, active_speech_sec)), 2)
+        if active_speech_sec > 0
+        else 0.0
+    )
 
-            # Hyphenated sub-word repetition in verbatim STT (e.g. "b-b-but" or "pr-practice")
-            if "-" in norm_w and len(norm_w) >= 3:
-                parts = [p for p in norm_w.split("-") if p]
-                if len(parts) >= 2 and parts[-1].startswith(parts[0][:1]):
-                    ev_type = "sound_repetition" if len(parts[0]) == 1 else "syllable_repetition"
-                    stuttering_events.append(
-                        {
-                            "id": f"srep_{len(stuttering_events) + 1}",
-                            "event_type": ev_type,
-                            "category": "repetition",
-                            "start_time_sec": w_start,
-                            "end_time_sec": w_end,
-                            "duration_sec": round(max(0.25, w_end - w_start), 2),
-                            "word": raw_w,
-                            "confidence": 0.86,
-                            "evidence_source": "hybrid_audio_stt",
-                            "evidence": f"Sub-word repetition pattern ('{raw_w}') detected in verbatim speech alignment.",
-                            "uncertainty": "model_prediction_unconfirmed",
-                            "requires_slp_review": False,
-                        }
-                    )
+    # Smoothed 5-frame RMS envelope for acoustic syllable-nuclei peak counting
+    smooth_rms = [0.0] * num_frames
+    for i in range(num_frames):
+        lo = max(0, i - 2)
+        hi = min(num_frames, i + 3)
+        smooth_rms[i] = sum(frame_rms[lo:hi]) / float(hi - lo)
 
-    # Aggregate multi-label counts
-    counts: Dict[str, int] = {k: 0 for k in STUTTERING_TARGET_LABELS + AUXILIARY_NON_STUTTERING_LABELS}
+    peak_min_amp = max(speech_thresh * 1.15, max_rms * 0.10)
+    syllable_peaks = 0
+    last_peak_frame = -12
+    for i in range(1, num_frames - 1):
+        if (
+            smoothed_state[i] > 0
+            and smooth_rms[i] >= peak_min_amp
+            and smooth_rms[i] >= smooth_rms[i - 1]
+            and smooth_rms[i] > smooth_rms[i + 1]
+            and (i - last_peak_frame) >= 11  # >= 110ms spacing
+        ):
+            syllable_peaks += 1
+            last_peak_frame = i
+
+    est_syllable_rate = (
+        round(syllable_peaks / active_speech_sec, 2) if active_speech_sec >= 0.5 else 0.0
+    )
+
+    # Pause metrics
+    pause_count = len(natural_pause_durations)
+    total_pause_sec = round(sum(natural_pause_durations), 2)
+    mean_pause_sec = round(total_pause_sec / float(pause_count), 2) if pause_count > 0 else 0.0
+    max_pause_sec = max(natural_pause_durations) if natural_pause_durations else 0.0
+    pause_freq_per_min = (
+        round(pause_count / (total_duration_sec / 60.0), 1) if total_duration_sec >= 1.0 else 0.0
+    )
+
+    # Objective, factual speech timing observations (never diagnostic, never transcript-dependent)
+    timing_observations: List[str] = []
+    if insufficient_evidence:
+        timing_observations.append(
+            f"Active speech ({active_speech_sec:.1f}s) or SNR ({snr_db:.1f} dB) was below threshold for full speech timing assessment."
+        )
+    else:
+        timing_observations.append(
+            f"Active speech comprised {speech_ratio_pct:.1f}% ({active_speech_sec:.1f}s) of the {total_duration_sec:.1f}s recording across {speech_segments_count} speech segment(s)."
+        )
+        if pause_count > 0:
+            timing_observations.append(
+                f"Detected {pause_count} natural phrasing pause(s) averaging {mean_pause_sec:.2f}s ({pause_freq_per_min:.1f} pauses/min)."
+            )
+        else:
+            timing_observations.append(
+                f"No intra-phrase natural pauses >= 0.35s detected; longest continuous speech segment lasted {longest_speech_sec:.2f}s."
+            )
+        if est_syllable_rate > 0:
+            timing_observations.append(
+                f"Acoustic intensity envelope indicated ~{syllable_peaks} vocal pulse/syllable nuclei (~{est_syllable_rate:.1f} pulses/sec during active speech)."
+            )
+
+    # Aggregate multi-label counts (no transcript-derived word_repetition or interjection here)
+    counts: Dict[str, int] = dict(empty_counts)
     for ev in stuttering_events:
         et = ev["event_type"]
         if et in counts:
@@ -551,12 +652,37 @@ def analyze_16khz_pcm_signal(
         if et in counts:
             counts[et] += 1
 
+    spectral_features: Dict[str, Any] = {
+        "rms_energy_mean": round(rms_mean, 5),
+        "rms_energy_std": round(rms_std, 5),
+        "rms_energy_peak": round(max_rms, 5),
+        "zcr_mean": round(zcr_mean, 4),
+        "zcr_std": round(zcr_std, 4),
+        "spectral_flux_mean": round(flux_mean, 5),
+        "snr_db": round(snr_db, 1),
+        "voiced_ratio_percent": voiced_ratio_pct,
+        "energy_stability_percent": energy_stability_pct,
+        "clipped_frames": clipped_frames,
+    }
+    optional_librosa_spec = _extract_optional_librosa_spectral(samples, sr)
+    if optional_librosa_spec:
+        spectral_features.update(optional_librosa_spec)
+
     return {
         "processing_status": "insufficient_evidence" if insufficient_evidence else "completed",
+        "pipeline_mode": "direct_audio",
+        "transcript_required": False,
         "model_version": LOADED_MODEL_VERSION,
         "neural_checkpoint_loaded": LOADED_NEURAL_MODEL is not None,
         "timestamps_supported": True,
         "timestamp_granularity": "acoustic_frame_10ms",
+        "audio_duration_sec": round(total_duration_sec, 2),
+        "confidence_available": False,
+        "confidence_score": None,
+        "confidence_note": (
+            "Overall calibrated model confidence is unavailable without a calibrated neural checkpoint; "
+            "acoustic signal indicators and any uncalibrated 3-second ML window scores are reported separately."
+        ),
         "insufficient_evidence_reason": (
             "Active speech duration or Signal-to-Noise Ratio is below minimum threshold for reliable assessment."
             if insufficient_evidence
@@ -565,7 +691,29 @@ def analyze_16khz_pcm_signal(
         "audio_quality_warnings": warnings,
         "stuttering_events": stuttering_events,
         "non_stuttering_events": non_stuttering_events,
+        "detected_acoustic_patterns": stuttering_events,
         "counts": counts,
+        "pause_metrics": {
+            "pause_count": pause_count,
+            "total_pause_duration_sec": total_pause_sec,
+            "mean_pause_duration_sec": mean_pause_sec,
+            "max_pause_duration_sec": max_pause_sec,
+            "pause_frequency_per_min": pause_freq_per_min,
+        },
+        "speech_timing": {
+            "active_speech_duration_sec": round(active_speech_sec, 2),
+            "silent_duration_sec": round(silent_sec, 2),
+            "speech_ratio_percent": speech_ratio_pct,
+            "speech_segments_count": speech_segments_count,
+            "mean_speech_segment_duration_sec": mean_speech_seg_dur,
+            "longest_continuous_speech_sec": round(longest_speech_sec, 2),
+            "speech_continuity_ratio": continuity_ratio,
+            "speech_segment_duration_cv": speech_seg_cv,
+            "acoustic_syllable_nuclei_count": syllable_peaks,
+            "estimated_syllable_rate_per_sec": est_syllable_rate,
+        },
+        "speech_timing_observations": timing_observations,
+        "spectral_features": spectral_features,
         "acoustic_metrics": {
             "total_duration_sec": round(total_duration_sec, 2),
             "active_speech_duration_sec": round(active_speech_sec, 2),
@@ -579,46 +727,112 @@ def analyze_16khz_pcm_signal(
     }
 
 
-def process_analyze_request_payload(payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+def _build_model_prediction_summary(experimental_res: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Processes a JSON payload containing base64 `audio_base64`, optional `transcript`,
-    `word_timestamps`, and `target_passage_text`.
+    Summarizes the compatible audio-only ML model prediction (`speakease_stuttering_model.joblib`)
+    honestly: never fabricates predictions or calibrated confidence when unavailable or uncalibrated.
     """
-    b64_audio = payload.get("audio_base64", "")
-    if not b64_audio:
-        return 400, {
-            "processing_status": "error",
-            "error": "Missing 'audio_base64' in request payload.",
+    status = experimental_res.get("status", "unavailable")
+    if status == "success":
+        windows = experimental_res.get("windows") or []
+        predicted_labels_set = set()
+        max_scores: Dict[str, float] = {}
+        for win in windows:
+            for ev in win.get("events", []):
+                label = ev.get("event")
+                score = float(ev.get("model_score", 0.0))
+                if label:
+                    if label not in max_scores or score > max_scores[label]:
+                        max_scores[label] = score
+                    if ev.get("predicted"):
+                        predicted_labels_set.add(label)
+
+        return {
+            "supported": True,
+            "status": "completed",
+            "model_name": experimental_res.get("model_name"),
+            "model_type": experimental_res.get("model_type"),
+            "requires_transcript": False,
+            "calibrated_confidence_available": False,
+            "confidence_score": None,
+            "processed_windows": experimental_res.get("processed_windows", len(windows)),
+            "predicted_labels": sorted(predicted_labels_set),
+            "max_model_scores": max_scores,
+            "window_predictions": windows,
+            "note": experimental_res.get("score_note"),
         }
 
-    try:
-        audio_bytes = base64.b64decode(b64_audio)
-    except Exception as exc:
+    return {
+        "supported": False,
+        "status": status,
+        "model_name": experimental_res.get("model_name"),
+        "model_type": experimental_res.get("model_type"),
+        "requires_transcript": False,
+        "calibrated_confidence_available": False,
+        "confidence_score": None,
+        "predicted_labels": [],
+        "max_model_scores": {},
+        "window_predictions": [],
+        "reason": experimental_res.get("reason") or experimental_res.get("error") or "Model unavailable in current runtime.",
+        "note": experimental_res.get("score_note"),
+    }
+
+
+def process_audio_bytes_request(audio_bytes: bytes) -> Tuple[int, Dict[str, Any]]:
+    """
+    Runs the complete direct-audio processing pipeline on raw audio bytes
+    (no transcript or speech-to-text conversion).
+    """
+    if not audio_bytes or len(audio_bytes) < 64:
         return 400, {
             "processing_status": "error",
-            "error": f"Invalid base64 audio encoding: {exc}",
+            "pipeline_mode": "direct_audio",
+            "error": "Missing or truncated audio payload (< 64 bytes).",
         }
 
     samples, err_msg = decode_audio_to_16khz_pcm(audio_bytes)
     if samples is None:
         return 422, {
             "processing_status": "error",
+            "pipeline_mode": "direct_audio",
             "error": err_msg or "Failed to decode audio recording.",
         }
 
-    result = analyze_16khz_pcm_signal(
-        samples=samples,
-        transcript=payload.get("transcript", "") or "",
-        word_timestamps=payload.get("word_timestamps"),
-        target_passage_text=payload.get("target_passage_text"),
-    )
+    result = analyze_16khz_pcm_signal(samples=samples)
 
-    # Run experimental Scikit-learn model separately (never breaks primary pipeline)
-    result["experimental_model"] = run_experimental_sklearn_prediction(
+    # Run compatible 936-feature Scikit-learn audio model (never requires transcript)
+    experimental_res = run_experimental_sklearn_prediction(
         audio_bytes=audio_bytes,
         decoded_16k_samples=samples,
     )
+    result["experimental_model"] = experimental_res
+    result["model_prediction"] = _build_model_prediction_summary(experimental_res)
     return 200, result
+
+
+def process_analyze_request_payload(payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    """
+    Processes a JSON payload containing base64 `audio_base64`.
+    Any legacy `transcript` fields are ignored in direct-audio mode.
+    """
+    b64_audio = payload.get("audio_base64", "")
+    if not b64_audio:
+        return 400, {
+            "processing_status": "error",
+            "pipeline_mode": "direct_audio",
+            "error": "Missing 'audio_base64' in request payload.",
+        }
+
+    try:
+        audio_bytes = base64.b64decode(b64_audio, validate=True)
+    except Exception as exc:
+        return 400, {
+            "processing_status": "error",
+            "pipeline_mode": "direct_audio",
+            "error": f"Invalid base64 audio encoding: {exc}",
+        }
+
+    return process_audio_bytes_request(audio_bytes)
 
 
 # Optional FastAPI Binding (when fastapi is installed in the Python environment)
@@ -627,8 +841,8 @@ try:
     from fastapi.responses import JSONResponse
 
     app = FastAPI(
-        title="SpeakEase Audio-Based Stammering Detection API",
-        version="2.1.0",
+        title="SpeakEase Direct Audio Analysis API",
+        version="2.2.0",
     )
 
     @app.on_event("startup")
@@ -639,6 +853,8 @@ try:
     def health_check() -> Dict[str, Any]:
         return {
             "status": "ok",
+            "pipeline_mode": "direct_audio",
+            "transcript_required": False,
             "model_version": LOADED_MODEL_VERSION,
             "neural_checkpoint_loaded": LOADED_NEURAL_MODEL is not None,
             "torch_available": TORCH_AVAILABLE,
@@ -654,7 +870,39 @@ try:
         if not authorization and not x_service_token:
             raise HTTPException(status_code=401, detail="Unauthorized: Missing Bearer token or X-Service-Token")
 
-        body = await request.json()
+        expected_secret = os.getenv("ML_SERVICE_SECRET")
+        if expected_secret and x_service_token and x_service_token != expected_secret and not authorization:
+            raise HTTPException(status_code=401, detail="Unauthorized: Invalid X-Service-Token")
+
+        content_type = (request.headers.get("content-type") or "").lower()
+        if "multipart/form-data" in content_type:
+            form = await request.form()
+            upload = form.get("audio") or form.get("file")
+            if upload is None or not hasattr(upload, "read"):
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "processing_status": "error",
+                        "pipeline_mode": "direct_audio",
+                        "error": "Missing 'audio' or 'file' field in multipart form upload.",
+                    },
+                )
+            audio_bytes = await upload.read()
+            status_code, response_dict = process_audio_bytes_request(audio_bytes)
+            return JSONResponse(status_code=status_code, content=response_dict)
+
+        try:
+            body = await request.json()
+        except Exception as exc:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "processing_status": "error",
+                    "pipeline_mode": "direct_audio",
+                    "error": f"Invalid JSON request body: {exc}",
+                },
+            )
+
         status_code, response_dict = process_analyze_request_payload(body)
         return JSONResponse(status_code=status_code, content=response_dict)
 
@@ -684,7 +932,7 @@ except ImportError:
 class StdlibInferenceHandler(BaseHTTPRequestHandler):
     """
     Lightweight standard-library HTTP handler for `GET /health` and `POST /analyze-audio`
-    when running in container environments where `fastapi`/`uvicorn` are not installed.
+    when running in environments where `fastapi`/`uvicorn` are not installed.
     """
 
     def log_message(self, format: str, *args: Any) -> None:
@@ -704,6 +952,8 @@ class StdlibInferenceHandler(BaseHTTPRequestHandler):
                 200,
                 {
                     "status": "ok",
+                    "pipeline_mode": "direct_audio",
+                    "transcript_required": False,
                     "model_version": LOADED_MODEL_VERSION,
                     "neural_checkpoint_loaded": LOADED_NEURAL_MODEL is not None,
                     "torch_available": TORCH_AVAILABLE,
@@ -724,6 +974,7 @@ class StdlibInferenceHandler(BaseHTTPRequestHandler):
                 401,
                 {
                     "processing_status": "error",
+                    "pipeline_mode": "direct_audio",
                     "error": "Unauthorized: Missing Authorization or X-Service-Token header.",
                 },
             )
@@ -731,14 +982,28 @@ class StdlibInferenceHandler(BaseHTTPRequestHandler):
 
         content_len = int(self.headers.get("Content-Length", "0") or "0")
         if content_len <= 0:
-            self._send_json(400, {"processing_status": "error", "error": "Empty request body"})
+            self._send_json(
+                400,
+                {
+                    "processing_status": "error",
+                    "pipeline_mode": "direct_audio",
+                    "error": "Empty request body",
+                },
+            )
             return
 
         try:
             body_bytes = self.rfile.read(content_len)
             payload = json.loads(body_bytes.decode("utf-8"))
         except Exception as exc:
-            self._send_json(400, {"processing_status": "error", "error": f"Invalid JSON payload: {exc}"})
+            self._send_json(
+                400,
+                {
+                    "processing_status": "error",
+                    "pipeline_mode": "direct_audio",
+                    "error": f"Invalid JSON payload: {exc}",
+                },
+            )
             return
 
         status_code, response_dict = process_analyze_request_payload(payload)
@@ -746,7 +1011,7 @@ class StdlibInferenceHandler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="SpeakEase Audio Stammering Detection Service")
+    parser = argparse.ArgumentParser(description="SpeakEase Direct Audio Analysis Service")
     parser.add_argument("--cli-stdin", action="store_true", help="Read JSON request from stdin and write JSON to stdout")
     parser.add_argument("--serve", action="store_true", help="Run HTTP inference server on --port")
     parser.add_argument("--port", type=int, default=8001, help="Port for HTTP server")
@@ -767,6 +1032,7 @@ if __name__ == "__main__":
                 json.dumps(
                     {
                         "processing_status": "error",
+                        "pipeline_mode": "direct_audio",
                         "http_status": 500,
                         "error": f"Python ML service exception: {str(e)}",
                     }
@@ -781,7 +1047,9 @@ if __name__ == "__main__":
         print(
             json.dumps(
                 {
-                    "service": "SpeakEase Audio ML Service",
+                    "service": "SpeakEase Direct Audio ML Service",
+                    "pipeline_mode": "direct_audio",
+                    "transcript_required": False,
                     "model_version": LOADED_MODEL_VERSION,
                     "neural_checkpoint_loaded": LOADED_NEURAL_MODEL is not None,
                     "torch_available": TORCH_AVAILABLE,
@@ -790,4 +1058,3 @@ if __name__ == "__main__":
                 indent=2,
             )
         )
-

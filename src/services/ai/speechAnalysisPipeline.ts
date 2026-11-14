@@ -1,13 +1,14 @@
 import { spawnSync } from "child_process";
 import { GoogleGenAI } from "@google/genai";
-import { processTranscriptWithGroq, transcribeAudioWithGroqWhisper, WhisperWordTimestamp } from "./groqService";
-import {
-  analyzeSpeechWithGemini,
-  GeminiSpeechAnalysisResult,
-  AreaHistoricalProgress,
-} from "./geminiService";
 import { analyzeAudioAcoustics } from "./acousticAudioAnalyzer";
 import { analyzeAudioWithPythonMLService } from "./stammeringDetectionClient";
+import { processDirectAudioWithGroq, type DirectAudioGroqResult } from "./groqService";
+import {
+  generateDirectAudioFeedbackWithGemini,
+  type DirectAudioGeminiResult,
+  type DirectAudioPriorSessionSummary,
+} from "./geminiService";
+import { getExerciseDetailsById } from "../../data/exerciseDetailsData";
 
 export interface SpeechAnalysisPipelineInput {
   sessionId: string;
@@ -26,32 +27,38 @@ export interface SpeechAnalysisPipelineInput {
   supabase: any;
   pool?: any;
   isRetry?: boolean;
+  aiProviders?: {
+    mlAnalyzer?: typeof analyzeAudioWithPythonMLService;
+    groqProcessor?: typeof processDirectAudioWithGroq;
+    geminiGenerator?: typeof generateDirectAudioFeedbackWithGemini;
+  };
 }
 
 export interface SpeechAnalysisPipelineOutput {
   success: boolean;
   sessionId: string;
-  transcript: string;
+  pipelineMode: "direct_audio";
+  transcript: string | null;
+  audioDurationSec: number;
+  processingStatus: "completed" | "insufficient_evidence" | "error";
+  feedbackStatus: "completed" | "partial_groq_only" | "unavailable";
+  aiFeedbackAvailable: boolean;
   speechMetrics: {
-    speechRate: number;
+    speechRate: number | null;
     pauses: number;
     possibleRepetitions: number;
     possibleProlongations: number;
+    possibleBlocks: number;
   };
-  aiAnalysis: {
-    summary: string;
-    practiceFocus: string;
-    recommendedExercise: string;
-    recommendedDuration: number;
-    patientFeedback: string;
-    slpSummary: string;
-    recommendationReason: string;
-    observations: Array<{ type: string; description: string }>;
-    confidence: number;
-    aiModel: string;
-    processingModel: string;
-    transcriptionProvider: string;
-  };
+  detectedAcousticPatterns: any[];
+  pauseMeasurements: any;
+  speechTiming: any;
+  speechTimingObservations: string[];
+  spectralFeatures: any;
+  modelPrediction: any;
+  confidenceAvailable: boolean;
+  confidenceScore: number | null;
+  aiAnalysis: Record<string, any>;
   practiceLevel: string;
   observation: string;
 }
@@ -65,17 +72,6 @@ const ai = process.env.GEMINI_API_KEY
       },
     })
   : null;
-
-function normalizeCount(val: any): number {
-  if (val === null || val === undefined) return 0;
-  if (Array.isArray(val)) return val.length;
-  if (typeof val === "number") return isNaN(val) ? 0 : Math.max(0, Math.round(val));
-  if (typeof val === "string") {
-    const parsed = parseFloat(val);
-    return isNaN(parsed) ? 0 : Math.max(0, Math.round(parsed));
-  }
-  return 0;
-}
 
 export function calculatePracticeLevel(metrics?: {
   repetitions?: number | null;
@@ -118,8 +114,8 @@ export function calculatePracticeLevel(metrics?: {
 }
 
 /**
- * Fallback Gemini Multimodal Audio Transcriber if Groq Whisper is unavailable or fails.
- * Strictly performs verbatim speech-to-text transcription only (never used as an acoustic stammering detector).
+ * Retained helper for offline dataset evaluation tools (`disfluencyDatasetEvaluator.ts`).
+ * NOT used in the live patient speech analysis pipeline (`runSpeechAnalysisPipeline`).
  */
 export async function fallbackGeminiTranscription(audioBuffer: Buffer, mimeType: string) {
   if (!ai) return null;
@@ -168,8 +164,10 @@ Transcribe only what is spoken in the audio (preserving any repeated words or sy
 }
 
 /**
- * Central Orchestration Service for the SpeakEase Multi-AI Processing Pipeline:
- * PATIENT VOICE -> GROQ WHISPER (Primary STT) / GEMINI (Fallback STT) -> GROQ (Fast Structuring) -> GEMINI (Deep Clinical Analysis) -> SUPABASE
+ * Central Orchestration Service for the SpeakEase Direct Audio Analysis Pipeline:
+ *   USER AUDIO -> SECURE UPLOAD -> PYTHON DIRECT AUDIO ML SERVICE -> ACOUSTIC SIGNAL FEATURES & COMPATIBLE ML MODEL -> SUPABASE
+ *
+ * Operates strictly on raw audio without Speech-to-Text transcription.
  */
 export async function runSpeechAnalysisPipeline({
   sessionId,
@@ -180,8 +178,9 @@ export async function runSpeechAnalysisPipeline({
   supabase,
   pool,
   isRetry = false,
+  aiProviders,
 }: SpeechAnalysisPipelineInput): Promise<SpeechAnalysisPipelineOutput> {
-  console.log(`[PIPELINE_START] Beginning Multi-AI processing pipeline for session ${sessionId}`);
+  console.log(`[PIPELINE_START] Beginning Direct Audio Analysis pipeline for session ${sessionId}`);
 
   // STAGE 1: AUDIO VALIDATION & SECURE PERSISTENCE
   if (!audioBuffer || audioBuffer.length === 0) {
@@ -189,7 +188,6 @@ export async function runSpeechAnalysisPipeline({
     throw new Error("AUDIO_RETRIEVAL_FAILED: Audio buffer is empty or missing.");
   }
 
-  // Update session status to processing
   try {
     await supabase.from("sessions").update({ analysis_status: "processing" }).eq("id", sessionId);
     if (pool) {
@@ -199,7 +197,6 @@ export async function runSpeechAnalysisPipeline({
     console.warn("Could not set processing status:", statusErr.message);
   }
 
-  // Save raw audio to Postgres session_audio table and Supabase storage
   const cleanMime = (mimeType || "audio/webm").split(";")[0].trim();
   const ext = cleanMime.includes("mp4") || cleanMime.includes("m4a")
     ? "mp4"
@@ -222,7 +219,6 @@ export async function runSpeechAnalysisPipeline({
           [sessionId, audioBuffer, mimeType || "audio/webm"]
         );
 
-        // Verify saved audio
         const verifyRes = await pool.query(
           "SELECT octet_length(audio_data) as len FROM session_audio WHERE session_id = $1",
           [sessionId]
@@ -233,7 +229,6 @@ export async function runSpeechAnalysisPipeline({
         savedToDbOrStorage = true;
         console.log(`[AUDIO_SAVED] Audio verified in database for session ${sessionId} (${verifyRes.rows[0].len} bytes)`);
 
-        // Save optional metadata columns on session_audio and sessions
         try {
           await pool.query(
             `UPDATE session_audio SET file_size = $1, storage_path = $2 WHERE session_id = $3`,
@@ -273,7 +268,6 @@ export async function runSpeechAnalysisPipeline({
       if (!uploadErr) {
         savedToDbOrStorage = true;
       } else {
-        // Also try default .webm path if custom extension wasn't used previously
         console.warn("Supabase storage upload notice:", uploadErr.message);
       }
     } catch (storageErr: any) {
@@ -285,15 +279,19 @@ export async function runSpeechAnalysisPipeline({
     }
   }
 
-  // Determine Authoritative Duration
+  // Determine Authoritative Duration via ffprobe
   let authoritativeDuration = sessionInfo.duration || 0;
   try {
-    const probeResult = spawnSync("ffprobe", [
-      "-v", "error",
-      "-show_entries", "format=duration",
-      "-of", "default=noprint_wrappers=1:nokey=1",
-      "-"
-    ], { input: audioBuffer, timeout: 5000 });
+    const probeResult = spawnSync(
+      "ffprobe",
+      [
+        "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        "-",
+      ],
+      { input: audioBuffer, timeout: 5000 }
+    );
     const out = probeResult.stdout?.toString().trim();
     const durSec = parseFloat(out);
     if (!isNaN(durSec) && durSec > 0) {
@@ -305,256 +303,406 @@ export async function runSpeechAnalysisPipeline({
 
   if (authoritativeDuration <= 0) authoritativeDuration = 1;
 
-  // STAGE 2: VOICE-TO-TEXT (GROQ WHISPER PRIMARY -> GEMINI MULTIMODAL FALLBACK)
-  let transcript = "";
-  let transcriptionProvider = "groq-whisper";
-  let wordTimestamps: WhisperWordTimestamp[] = [];
-
-  const groqWhisperResult = await transcribeAudioWithGroqWhisper(audioBuffer, mimeType).catch((groqErr) => {
-    console.warn("[transcription_notice] Primary Groq Whisper encountered an issue:", groqErr?.message || groqErr);
-    return null;
-  });
-
-  if (groqWhisperResult?.words && groqWhisperResult.words.length > 0) {
-    wordTimestamps = groqWhisperResult.words;
-  }
-
-  if (groqWhisperResult && groqWhisperResult.transcript && groqWhisperResult.transcript.trim().length > 0) {
-    transcript = groqWhisperResult.transcript.trim();
-    transcriptionProvider = "groq-whisper";
-  } else {
-    // Fallback to Gemini multimodal verbatim speech transcription
-    console.log(`[transcription_notice] Groq Whisper unavailable or empty, engaging resilient Gemini verbatim transcriber for session ${sessionId}`);
-    const fallbackStt = await fallbackGeminiTranscription(audioBuffer, mimeType).catch((gemErr) => {
-      console.warn("[transcription_notice] Gemini fallback transcriber error:", gemErr?.message || gemErr);
-      return null;
-    });
-
-    if (fallbackStt && fallbackStt.transcript && fallbackStt.transcript.trim().length > 0) {
-      transcript = fallbackStt.transcript.trim();
-      transcriptionProvider = "gemini-fallback";
-    }
-  }
-
-  // Ensure transcription failures produce a clear, actionable error rather than generating misleading results
-  if (!transcript || transcript.trim().length === 0) {
-    throw new Error(
-      "TRANSCRIPTION_FAILED: Could not transcribe spoken audio from this recording. Please ensure your microphone is working and speak clearly."
-    );
-  }
-
-  // Fetch reading passage text if assigned exercise or general practice session
-  let targetPassageText: string | null = sessionInfo.target_passage_text || null;
-  let exerciseTitle: string | null = sessionInfo.passage_title || null;
-  if (sessionInfo.exercise_id) {
-    try {
-      const { data: exData } = await supabase
-        .from("exercises")
-        .select("name, plain_practice_text")
-        .eq("id", sessionInfo.exercise_id)
-        .maybeSingle();
-      if (exData) {
-        if (exData.name) exerciseTitle = exData.name;
-        if (exData.plain_practice_text) targetPassageText = exData.plain_practice_text;
-      }
-    } catch (exErr: any) {
-      console.warn("Could not fetch exercise info:", exErr.message);
-    }
-  }
-
-  // STAGE 2.5: PYTHON AUDIO ML SERVICE + DEEP ACOUSTIC SIGNAL ANALYSIS
-  const pythonMlResult = await analyzeAudioWithPythonMLService({
+  // STAGE 2: DIRECT PYTHON AUDIO ML PROCESSING (NO SPEECH-TO-TEXT)
+  const mlAnalyzer = aiProviders?.mlAnalyzer || analyzeAudioWithPythonMLService;
+  const pythonMlResult = await mlAnalyzer({
     audioBuffer,
-    transcript,
-    wordTimestamps,
-    targetPassageText,
   });
 
+  // STAGE 3: UNIFIED DIRECT ACOUSTIC & TEMPORAL SIGNAL ANALYSIS
   const acousticResult = analyzeAudioAcoustics({
     audioBuffer,
-    transcript,
-    targetPassageText,
     fallbackDurationSec: authoritativeDuration,
-    wordTimestamps,
     pythonMlResult,
   });
 
-  // Calculate Speaking Rate (WPM = spoken words / total recording duration in minutes)
-  // Articulation rate (activeWpm) is kept separate inside acousticResult
-  const wordCount = acousticResult.wordCount;
-  const calculatedWpm = acousticResult.overallWpm;
-
-  // STAGE 3: FAST PROCESSING LAYER (GROQ)
-  let groqResult = await processTranscriptWithGroq(transcript, {
-    repetitions: acousticResult.repetitionsCount,
-    pauses: acousticResult.pausesCount,
-    speech_rate: calculatedWpm,
-  });
-
-  const processingModel = groqResult?.provider === "groq" ? "groq/llama-3.3-70b" : "fast-parser";
-
-  // STAGE 4: HISTORICAL PATIENT CONTEXT & TREND COMPARISON (Same user & comparable exercise scope only)
-  let priorContext = "Baseline practice session (no prior comparable recorded session).";
-  let historicalData: AreaHistoricalProgress = {
-    hasHistory: false,
-    sessionCount: 0,
-    explanation: "Baseline practice session. Complete more practice sessions to view your progress trends over time.",
-  };
-
-  try {
-    const currentExerciseId = sessionInfo?.exercise_id || null;
-    const { data: rawPriorSessions } = await supabase
-      .from("sessions")
-      .select("id, created_at, duration, exercise_id, analysis_status")
-      .eq("user_id", user.id)
-      .neq("id", sessionId)
-      .order("created_at", { ascending: false })
-      .limit(10);
-
-    const priorSessions = (rawPriorSessions || [])
-      .filter(
-        (s: any) =>
-          (s.exercise_id || null) === currentExerciseId &&
-          (!s.analysis_status || s.analysis_status === "completed")
-      )
-      .slice(0, 5);
-
-    if (priorSessions.length > 0) {
-      const priorSessionIds = priorSessions.map((s: any) => s.id);
-      const { data: priorMetricsList } = await supabase
-        .from("speech_metrics")
-        .select("session_id, repetitions, pauses, prolongations, speech_rate, created_at")
-        .in("session_id", priorSessionIds);
-
-      const metricsMap = new Map((priorMetricsList || []).map((m: any) => [m.session_id, m]));
-      const formattedPrevious: Array<{
-        id: string;
-        date: string;
-        wpm: number;
-        repetitions: number;
-        pauses: number;
-        durationSec: number;
-      }> = [];
-
-      priorSessions.forEach((s: any) => {
-        const m = metricsMap.get(s.id) as any;
-        if (m) {
-          formattedPrevious.push({
-            id: s.id,
-            date: new Date(s.created_at).toLocaleDateString("en-US", { month: "short", day: "numeric" }),
-            wpm: Number(m.speech_rate) || 0,
-            repetitions: Number(m.repetitions) || 0,
-            pauses: Number(m.pauses) || 0,
-            durationSec: Number(s.duration) || 0,
-          });
-        }
-      });
-
-      if (formattedPrevious.length > 0) {
-        const lastSession = formattedPrevious[0];
-        const rateDiff = calculatedWpm - lastSession.wpm;
-        const rateDiffStr = rateDiff > 0 ? `+${rateDiff} WPM` : `${rateDiff} WPM`;
-
-        priorContext = `Prior comparable session on ${lastSession.date}: Speech rate ${lastSession.wpm} WPM, repetitions ${lastSession.repetitions}, pauses ${lastSession.pauses}.`;
-        historicalData = {
-          hasHistory: true,
-          sessionCount: formattedPrevious.length,
-          rateChangeWpm: rateDiff,
-          explanation: `Your speaking rate changed from ${lastSession.wpm} WPM in your previous session on ${lastSession.date} to ${calculatedWpm} WPM today (${rateDiffStr}). Review both recordings to compare your pacing.`,
-          previousSessions: formattedPrevious,
-        };
-      }
-    }
-  } catch (priorErr: any) {
-    console.warn("Could not load prior session context:", priorErr.message);
+  if (acousticResult.processingStatus === "error") {
+    throw new Error(
+      `INVALID_AUDIO: ${
+        acousticResult.insufficientEvidenceReason ||
+        pythonMlResult?.error ||
+        "Recorded audio could not be decoded for direct acoustic analysis."
+      }`
+    );
   }
 
-  // Consolidate metrics
   const finalMetrics = {
     repetitions: acousticResult.repetitionsCount,
     pauses: acousticResult.pausesCount,
     prolongations: acousticResult.prolongationsCount,
     blocks: acousticResult.blocksCount,
-    speech_rate: calculatedWpm,
+    speech_rate: null as number | null, // WPM requires transcript; not computed in direct-audio pipeline
   };
 
-  const practiceLevelResult = calculatePracticeLevel(finalMetrics);
-
-  // STAGE 5: DEEP REASONING & PERSONALIZED RECOMMENDATIONS (GEMINI)
-  const geminiResult: GeminiSpeechAnalysisResult = await analyzeSpeechWithGemini({
-    transcript,
-    groqOutput: groqResult,
-    duration: authoritativeDuration,
-    speechRate: finalMetrics.speech_rate,
+  const practiceLevelResult = calculatePracticeLevel({
     repetitions: finalMetrics.repetitions,
     pauses: finalMetrics.pauses,
     prolongations: finalMetrics.prolongations,
     blocks: finalMetrics.blocks,
-    practiceLevel: practiceLevelResult.level,
-    priorContext,
-    historicalData,
-    exerciseTitle,
-    acousticEvents: acousticResult.events,
-    pauseDetails: acousticResult.pauseDetails,
+    speech_rate: null,
   });
 
-  const observationText = geminiResult.slpSummary || geminiResult.sessionSummary;
+  const repEvents = acousticResult.events.filter((e) => e.category === "repetition");
+  const prolEvents = acousticResult.events.filter((e) => e.category === "prolongation");
+  const blockEvents = acousticResult.events.filter((e) => e.category === "block");
 
-  // STAGE 6: PERSISTENCE INTO SUPABASE & POSTGRES (SOURCE OF TRUTH)
-  console.log(`[ai_analysis_saved] Persisting multi-AI results to Supabase for session ${sessionId}`);
+  const baseStructuredObservations: Array<{ type: string; certainty?: string; description: string }> = [
+    ...acousticResult.speechTimingObservations.map((text) => ({
+      type: "timing",
+      certainty: "measured",
+      description: text,
+    })),
+    ...acousticResult.events.map((ev) => ({
+      type: ev.type,
+      certainty: "possible_interpretation",
+      description: ev.evidence,
+    })),
+  ];
+
+  const factualSummary =
+    acousticResult.processingStatus === "insufficient_evidence"
+      ? acousticResult.insufficientEvidenceReason ||
+        "Active speech duration or signal clarity was below threshold for full acoustic assessment."
+      : `Direct audio analysis processed ${acousticResult.totalDurationSec}s recording (${acousticResult.speechTiming.activeSpeechDurationSec}s active speech across ${acousticResult.speechTiming.speechSegmentsCount} segment(s), ${acousticResult.pauseMetrics.pauseCount} natural pause(s)). Acoustic indicators observed: ${finalMetrics.repetitions} repetition(s), ${finalMetrics.prolongations} prolongation(s), ${finalMetrics.blocks} possible block(s).`;
+
+  const mlRuntimeNote = acousticResult.modelPrediction?.supported
+    ? `Audio-only ML window model evaluated ${acousticResult.modelPrediction.processed_windows ?? 0} window(s) (predicted labels: ${
+        acousticResult.modelPrediction.predicted_labels.length > 0
+          ? acousticResult.modelPrediction.predicted_labels.join(", ")
+          : "none"
+      }; uncalibrated scores require SLP review).`
+    : `Audio-only ML window model was unavailable in the current runtime (${acousticResult.modelPrediction?.reason || "optional ML dependencies not loaded"}); frame-level acoustic signal analysis completed.`;
+
+  // Fetch strictly factual prior completed sessions (no WPM / no transcript) so Gemini never invents progress claims
+  let priorSessionsContext: DirectAudioPriorSessionSummary = {
+    hasHistory: false,
+    priorSessionCount: 0,
+    summary: "No comparable prior completed sessions available.",
+  };
+  try {
+    let priorRows: any[] = [];
+    if (pool) {
+      const pRes = await pool.query(
+        `SELECT s.id, s.duration, s.created_at, m.repetitions, m.prolongations, m.blocks, m.pauses
+         FROM sessions s
+         LEFT JOIN speech_metrics m ON m.session_id = s.id
+         WHERE s.user_id = $1 AND s.id <> $2 AND s.analysis_status = 'completed'
+         ORDER BY s.created_at DESC
+         LIMIT 5`,
+        [sessionInfo.user_id || user.id, sessionId]
+      );
+      priorRows = pRes.rows || [];
+    } else if (supabase) {
+      const { data: sRows } = await supabase
+        .from("sessions")
+        .select("id, duration, created_at")
+        .eq("user_id", sessionInfo.user_id || user.id)
+        .neq("id", sessionId)
+        .eq("analysis_status", "completed")
+        .order("created_at", { ascending: false })
+        .limit(5);
+      if (Array.isArray(sRows) && sRows.length > 0) {
+        const ids = sRows.map((r: any) => r.id);
+        const { data: mRows } = await supabase
+          .from("speech_metrics")
+          .select("session_id, repetitions, prolongations, blocks, pauses")
+          .in("session_id", ids);
+        const mMap = new Map<string, any>((mRows || []).map((m: any) => [m.session_id, m]));
+        priorRows = sRows.map((s: any) => {
+          const m = mMap.get(s.id) || {};
+          return { ...s, ...m };
+        });
+      }
+    }
+
+    if (priorRows.length > 0) {
+      priorSessionsContext = {
+        hasHistory: true,
+        priorSessionCount: priorRows.length,
+        summary: `Patient has ${priorRows.length} prior completed session(s) on record (factual acoustic counts supplied for reference only).`,
+        sessions: priorRows.map((r: any) => ({
+          date: r.created_at ? new Date(r.created_at).toISOString().split("T")[0] : "unknown",
+          durationSec: Number(r.duration) || 0,
+          repetitions: Number(r.repetitions) || 0,
+          prolongations: Number(r.prolongations) || 0,
+          possibleBlocks: Number(r.blocks) || 0,
+          naturalPauses: Number(r.pauses) || 0,
+        })),
+      };
+    }
+  } catch (histErr: any) {
+    console.warn("[pipeline_history_notice] Skipping prior session lookup:", histErr?.message || "unavailable");
+  }
+
+  const resolvedExerciseTitle =
+    sessionInfo.passage_title ||
+    (sessionInfo.exercise_id ? getExerciseDetailsById(sessionInfo.exercise_id)?.title : null) ||
+    null;
+
+  const acousticCounts = {
+    repetitions: finalMetrics.repetitions,
+    soundRepetitions: acousticResult.soundRepetitionsCount,
+    syllableRepetitions: acousticResult.syllableRepetitionsCount,
+    prolongations: finalMetrics.prolongations,
+    possibleBlocks: finalMetrics.blocks,
+    naturalPauses: acousticResult.naturalPausesCount,
+  };
+
+  // STAGE 4: GROQ FAST AI PROCESSING OF STRUCTURED DIRECT-AUDIO RESULTS (NO STT)
+  const groqProcessor = aiProviders?.groqProcessor || processDirectAudioWithGroq;
+  let groqResult: DirectAudioGroqResult = {
+    ok: false,
+    provider: "none",
+    model: null,
+    patternSummary: null,
+    structuredObservations: [],
+    potentialPracticeFocusAreas: [],
+    conciseFeedback: null,
+    slpReviewNotes: null,
+    errorReason: "Not executed",
+  };
+  try {
+    groqResult = await groqProcessor({
+      audioDurationSec: acousticResult.totalDurationSec,
+      processingStatus: acousticResult.processingStatus,
+      audioQualityWarnings: acousticResult.audioQualityWarnings || [],
+      pauseMetrics: acousticResult.pauseMetrics,
+      speechTiming: acousticResult.speechTiming,
+      speechTimingObservations: acousticResult.speechTimingObservations,
+      spectralFeatures: acousticResult.spectralFeatures,
+      detectedAcousticPatterns: acousticResult.events,
+      counts: acousticCounts,
+      modelPrediction: acousticResult.modelPrediction || pythonMlResult?.model_prediction || null,
+      exerciseTitle: resolvedExerciseTitle,
+    });
+  } catch (groqErr: any) {
+    console.warn("[pipeline_groq_notice] Groq stage failed cleanly; falling back to Gemini directly:", groqErr?.message || "error");
+  }
+
+  // STAGE 5: GOOGLE GEMINI PERSONALIZED FEEDBACK & CLINICAL-SUPPORT INTERPRETATION
+  const geminiGenerator = aiProviders?.geminiGenerator || generateDirectAudioFeedbackWithGemini;
+  let geminiResult: DirectAudioGeminiResult = {
+    ok: false,
+    provider: "none",
+    modelUsed: null,
+    positiveObservation: null,
+    focusArea: null,
+    nextPracticeSuggestion: null,
+    patientFeedback: null,
+    patientFriendlyExplanation: null,
+    slpSummary: null,
+    practiceFocus: null,
+    recommendedExercise: null,
+    recommendedDuration: null,
+    recommendationReason: null,
+    observations: [],
+    requiresSlpReview: finalMetrics.blocks > 0 || acousticResult.processingStatus === "insufficient_evidence",
+    errorReason: "Not executed",
+  };
+  try {
+    geminiResult = await geminiGenerator({
+      audioDurationSec: acousticResult.totalDurationSec,
+      processingStatus: acousticResult.processingStatus,
+      audioQualityWarnings: acousticResult.audioQualityWarnings || [],
+      pauseMetrics: acousticResult.pauseMetrics,
+      speechTiming: acousticResult.speechTiming,
+      speechTimingObservations: acousticResult.speechTimingObservations,
+      spectralFeatures: acousticResult.spectralFeatures,
+      detectedAcousticPatterns: acousticResult.events,
+      counts: acousticCounts,
+      modelPrediction: acousticResult.modelPrediction || pythonMlResult?.model_prediction || null,
+      groqResult: groqResult.ok ? groqResult : null,
+      priorSessionsContext,
+      exerciseTitle: resolvedExerciseTitle,
+    });
+  } catch (geminiErr: any) {
+    console.warn("[pipeline_gemini_notice] Gemini stage failed cleanly:", geminiErr?.message || "error");
+  }
+
+  // STAGE 6: ERROR-SAFE CONSOLIDATION (NEVER FABRICATE FEEDBACK IF BOTH PROVIDERS FAIL)
+  let feedbackStatus: "completed" | "partial_groq_only" | "unavailable" = "unavailable";
+  let aiFeedbackAvailable = false;
+  let aiModelLabel = "direct-audio-ml";
+  let processingModelLabel = "python-direct-audio-ml";
+
+  let positiveObservation: string | null = null;
+  let focusArea: string | null = null;
+  let nextPracticeSuggestion: string | null = null;
+  let patientFeedback: string | null = null;
+  let patientFriendlyExplanation: string | null = null;
+  let practiceFocus: string | null = null;
+  let recommendedExercise: string | null = null;
+  let recommendedDuration: number | null = null;
+  let recommendationReason: string | null = null;
+  let slpSummary: string;
+  let combinedObservations: Array<{ type: string; certainty?: string; description: string }> = [
+    ...baseStructuredObservations,
+  ];
+  let requiresSlpReview = Boolean(
+    finalMetrics.blocks > 0 ||
+      acousticResult.processingStatus === "insufficient_evidence" ||
+      acousticResult.modelPrediction?.supported
+  );
+
+  if (geminiResult.ok) {
+    feedbackStatus = "completed";
+    aiFeedbackAvailable = true;
+    aiModelLabel = geminiResult.modelUsed || "gemini-4-hydrogen";
+    processingModelLabel = groqResult.ok && groqResult.model ? `groq:${groqResult.model}` : "gemini-direct-fallback";
+
+    positiveObservation = geminiResult.positiveObservation;
+    focusArea = geminiResult.focusArea;
+    nextPracticeSuggestion = geminiResult.nextPracticeSuggestion;
+    patientFeedback = geminiResult.patientFeedback;
+    patientFriendlyExplanation = geminiResult.patientFriendlyExplanation;
+    practiceFocus = geminiResult.practiceFocus;
+    recommendedExercise = geminiResult.recommendedExercise;
+    recommendedDuration = geminiResult.recommendedDuration;
+    recommendationReason = geminiResult.recommendationReason;
+    slpSummary = `${factualSummary} ${mlRuntimeNote} AI Clinical-Support Interpretation (${aiModelLabel}): ${geminiResult.slpSummary}`;
+    requiresSlpReview = requiresSlpReview || geminiResult.requiresSlpReview;
+
+    if (geminiResult.observations.length > 0) {
+      combinedObservations = [
+        ...baseStructuredObservations,
+        ...geminiResult.observations,
+      ];
+    }
+  } else if (groqResult.ok) {
+    // Gemini failed, Groq succeeded: preserve measured acoustic results + Groq structured observations only
+    feedbackStatus = "partial_groq_only";
+    aiFeedbackAvailable = true;
+    aiModelLabel = groqResult.model ? `groq:${groqResult.model}` : "groq";
+    processingModelLabel = aiModelLabel;
+
+    patientFeedback = groqResult.conciseFeedback;
+    patientFriendlyExplanation = groqResult.conciseFeedback;
+    practiceFocus = groqResult.potentialPracticeFocusAreas[0] || null;
+    focusArea = groqResult.potentialPracticeFocusAreas[0] || null;
+    slpSummary = `${factualSummary} ${mlRuntimeNote} Groq Structured Summary (${groqResult.model}): ${groqResult.patternSummary}${
+      groqResult.slpReviewNotes ? ` ${groqResult.slpReviewNotes}` : ""
+    } (Gemini personalized feedback unavailable.)`;
+
+    if (groqResult.structuredObservations.length > 0) {
+      combinedObservations = [
+        ...baseStructuredObservations,
+        ...groqResult.structuredObservations.map((o) => ({
+          type: o.category,
+          certainty: o.evidenceType === "indicator" ? "possible_interpretation" : "measured",
+          description: o.observation,
+        })),
+      ];
+    }
+  } else {
+    // BOTH Groq and Gemini failed or were unconfigured:
+    // Preserve structured acoustic results ONLY — NEVER fabricate personalized coaching or recommendations.
+    feedbackStatus = "unavailable";
+    aiFeedbackAvailable = false;
+    slpSummary = `${factualSummary} ${mlRuntimeNote} AI narrative feedback is currently unavailable; review measured acoustic features and audio recording directly.`;
+  }
+
+  const observationText = slpSummary;
+
+  // STAGE 7: SINGLE CLEAN PERSISTENCE INTO POSTGRES OR SUPABASE
+  console.log(
+    `[ai_analysis_saved] Persisting direct-audio results (feedbackStatus=${feedbackStatus}) for session ${sessionId}`
+  );
 
   const aiAnalysisPayload = {
-    summary: geminiResult.sessionSummary,
-    practiceFocus: geminiResult.practiceFocus,
-    recommendedExercise: geminiResult.recommendedExercise,
-    recommendedDuration: geminiResult.recommendedDurationMinutes,
-    patientFeedback: geminiResult.patientFeedback,
-    slpSummary: geminiResult.slpSummary,
-    recommendationReason: geminiResult.recommendationReason,
-    observations: geminiResult.observations,
-    confidence: geminiResult.confidence,
-    aiModel: geminiResult.modelUsed,
-    processingModel,
-    transcriptionProvider,
-
-    // Phase 2 Audio ML & Acoustic Metadata
+    pipelineMode: "direct_audio",
+    transcriptRequired: false,
+    transcript: null,
+    transcriptionProvider: null,
+    aiModel: aiModelLabel,
+    processingModel: processingModelLabel,
     stammeringModelVersion: acousticResult.modelVersion,
     processingStatus: acousticResult.processingStatus,
+    feedbackStatus,
+    aiFeedbackAvailable,
+    aiFeedbackUnavailableReason:
+      feedbackStatus === "unavailable"
+        ? "AI feedback providers unavailable; measured acoustic results preserved."
+        : feedbackStatus === "partial_groq_only"
+        ? "Gemini interpretation unavailable; measured acoustic results and Groq structuring preserved."
+        : null,
+    audioDurationSec: acousticResult.totalDurationSec,
+    confidenceAvailable: acousticResult.confidenceAvailable,
+    confidence: acousticResult.confidenceScore,
+    confidenceNote: acousticResult.confidenceNote,
     audioQualityWarnings: acousticResult.audioQualityWarnings || [],
     insufficientEvidenceReason: acousticResult.insufficientEvidenceReason || null,
+
+    summary: factualSummary,
+    positiveObservation,
+    focusArea,
+    nextPracticeSuggestion,
+    patientFeedback,
+    patientFriendlyExplanation,
+    slpSummary,
+    practiceFocus,
+    recommendedExercise,
+    recommendedDuration,
+    recommendationReason,
+    requiresSlpReview,
+    groqSummary: groqResult.ok ? groqResult.patternSummary : null,
+    groqStructuredObservations: groqResult.ok ? groqResult.structuredObservations : [],
+    groqPotentialFocusAreas: groqResult.ok ? groqResult.potentialPracticeFocusAreas : [],
+    observations: combinedObservations,
+
+    detectedAcousticPatterns: acousticResult.events,
+    pauseMeasurements: acousticResult.pauseMetrics,
+    speechTiming: acousticResult.speechTiming,
+    speechTimingObservations: acousticResult.speechTimingObservations,
+    spectralFeatures: acousticResult.spectralFeatures,
+
     multiLabelCounts: {
-      sound_repetition: acousticResult.soundRepetitionsCount || 0,
-      syllable_repetition: acousticResult.syllableRepetitionsCount || 0,
-      word_repetition: acousticResult.wordRepetitionsCount || 0,
-      prolongation: acousticResult.prolongationsCount || 0,
-      possible_block: acousticResult.blocksCount || 0,
-      interjection: acousticResult.interjectionsCount || 0,
-      natural_pause: acousticResult.naturalPausesCount || 0,
+      sound_repetition: acousticResult.soundRepetitionsCount,
+      syllable_repetition: acousticResult.syllableRepetitionsCount,
+      word_repetition: 0,
+      prolongation: acousticResult.prolongationsCount,
+      possible_block: acousticResult.blocksCount,
+      interjection: 0,
+      natural_pause: acousticResult.naturalPausesCount,
     },
 
-    // Separate Experimental Scikit-Learn Model Output (Non-Diagnostic, Uncalibrated)
+    modelPrediction: acousticResult.modelPrediction || pythonMlResult?.model_prediction || null,
     experimentalModel: pythonMlResult?.experimental_model || null,
-
-    // Deep Unified Acoustic Analysis Data
     acousticAnalysis: acousticResult,
     events: acousticResult.events,
     pauseDetails: acousticResult.pauseDetails,
 
-    // Area-Specific Structures
-    repetitions: geminiResult.repetitions,
-    prolongations: geminiResult.prolongations,
-    blocks: geminiResult.blocks,
-    speechRate: geminiResult.speechRate,
-    pauses: geminiResult.pauses,
-    breathAndPhrasing: geminiResult.breathAndPhrasing,
-    historicalProgress: geminiResult.historicalProgress,
-    transcript,
+    repetitions: {
+      count: finalMetrics.repetitions,
+      label: finalMetrics.repetitions > 0 ? `${finalMetrics.repetitions} observed` : "0 observed",
+      events: repEvents,
+    },
+    prolongations: {
+      count: finalMetrics.prolongations,
+      label: finalMetrics.prolongations > 0 ? `${finalMetrics.prolongations} observed` : "0 observed",
+      events: prolEvents,
+    },
+    blocks: {
+      count: finalMetrics.blocks,
+      label: finalMetrics.blocks > 0 ? `${finalMetrics.blocks} possible` : "0 observed",
+      events: blockEvents,
+    },
+    pauses: {
+      count: finalMetrics.pauses,
+      details: acousticResult.pauseDetails,
+      metrics: acousticResult.pauseMetrics,
+    },
+    speechRate: {
+      wpm: null,
+      articulationWpm: null,
+      wordCount: null,
+      acousticSyllableRatePerSec: acousticResult.speechTiming.estimatedSyllableRatePerSec,
+      note: "Speaking rate (WPM) is unavailable without Speech-to-Text; acoustic syllable pulse rate is provided in speechTiming.",
+    },
   };
 
   let persistedViaPool = false;
   if (pool) {
     try {
-      // Upsert speech_metrics (including blocks and fine-grained counts when columns exist)
       try {
         await pool.query(
           `INSERT INTO speech_metrics (
@@ -581,12 +729,12 @@ export async function runSpeechAnalysisPipeline({
             finalMetrics.pauses,
             finalMetrics.prolongations,
             finalMetrics.blocks,
-            acousticResult.soundRepetitionsCount || 0,
-            acousticResult.syllableRepetitionsCount || 0,
-            acousticResult.wordRepetitionsCount || 0,
-            acousticResult.interjectionsCount || 0,
-            finalMetrics.speech_rate,
-            acousticResult.modelVersion || "speakease-acoustic-dsp-v2.1",
+            acousticResult.soundRepetitionsCount,
+            acousticResult.syllableRepetitionsCount,
+            0,
+            0,
+            null,
+            acousticResult.modelVersion,
           ]
         );
       } catch (metricErr: any) {
@@ -595,11 +743,10 @@ export async function runSpeechAnalysisPipeline({
         await pool.query(
           `INSERT INTO speech_metrics (session_id, repetitions, pauses, prolongations, speech_rate, created_at)
            VALUES ($1, $2, $3, $4, $5, NOW())`,
-          [sessionId, finalMetrics.repetitions, finalMetrics.pauses, finalMetrics.prolongations, finalMetrics.speech_rate]
+          [sessionId, finalMetrics.repetitions, finalMetrics.pauses, finalMetrics.prolongations, null]
         );
       }
 
-      // Upsert ai_observations
       try {
         await pool.query(
           `INSERT INTO ai_observations (
@@ -629,18 +776,18 @@ export async function runSpeechAnalysisPipeline({
             sessionId,
             observationText,
             observationText,
-            transcript,
+            null,
             JSON.stringify(aiAnalysisPayload),
-            geminiResult.practiceFocus,
-            geminiResult.recommendedExercise,
-            geminiResult.recommendedDurationMinutes,
-            geminiResult.patientFeedback,
-            geminiResult.slpSummary,
-            geminiResult.recommendationReason,
-            geminiResult.modelUsed,
-            processingModel,
-            transcriptionProvider,
-            geminiResult.confidence,
+            practiceFocus,
+            recommendedExercise,
+            recommendedDuration,
+            patientFeedback,
+            slpSummary,
+            recommendationReason,
+            aiModelLabel,
+            processingModelLabel,
+            null,
+            acousticResult.confidenceAvailable ? acousticResult.confidenceScore : null,
           ]
         );
       } catch (obsErr: any) {
@@ -658,23 +805,22 @@ export async function runSpeechAnalysisPipeline({
             sessionId,
             observationText,
             observationText,
-            transcript,
+            null,
             JSON.stringify(aiAnalysisPayload),
-            geminiResult.practiceFocus,
-            geminiResult.recommendedExercise,
-            geminiResult.recommendedDurationMinutes,
-            geminiResult.patientFeedback,
-            geminiResult.slpSummary,
-            geminiResult.recommendationReason,
-            geminiResult.modelUsed,
-            processingModel,
-            transcriptionProvider,
-            geminiResult.confidence,
+            practiceFocus,
+            recommendedExercise,
+            recommendedDuration,
+            patientFeedback,
+            slpSummary,
+            recommendationReason,
+            aiModelLabel,
+            processingModelLabel,
+            null,
+            acousticResult.confidenceAvailable ? acousticResult.confidenceScore : null,
           ]
         );
       }
 
-      // Update sessions table
       await pool.query(
         `UPDATE sessions 
          SET review_status = CASE WHEN review_status = 'REVIEWED' THEN review_status ELSE 'READY_FOR_REVIEW' END, 
@@ -691,29 +837,33 @@ export async function runSpeechAnalysisPipeline({
         [
           practiceLevelResult.level,
           authoritativeDuration,
-          transcript,
+          null,
           JSON.stringify(aiAnalysisPayload),
-          geminiResult.practiceFocus,
-          geminiResult.recommendedExercise,
-          geminiResult.recommendedDurationMinutes,
+          practiceFocus,
+          recommendedExercise,
+          recommendedDuration,
           sessionId,
         ]
       );
 
       persistedViaPool = true;
 
-      // Sync to corsair_entities & audit_logs
       try {
         const timestamp = new Date().toISOString();
         const accountId = "default";
         const metricEntityId = `metric_${sessionId}`;
         const metricPayload = {
           session_id: sessionId,
+          pipeline_mode: "direct_audio",
+          feedback_status: feedbackStatus,
           repetitions: finalMetrics.repetitions,
           pauses: finalMetrics.pauses,
           prolongations: finalMetrics.prolongations,
-          speech_rate: finalMetrics.speech_rate,
+          blocks: finalMetrics.blocks,
+          speech_rate: null,
           practice_level: practiceLevelResult.level,
+          practice_focus: practiceFocus,
+          recommended_exercise: recommendedExercise,
           observation: observationText,
           ai_analysis: aiAnalysisPayload,
           created_at: timestamp,
@@ -730,12 +880,14 @@ export async function runSpeechAnalysisPipeline({
           [
             "WORKFLOW_EXECUTION",
             JSON.stringify({
-              workflow: "Multi-AI Speech Analysis Pipeline",
+              workflow: "Direct Audio Analysis Pipeline",
               status: "Success",
+              feedbackStatus,
               sessionId,
               metrics: finalMetrics,
               practice_level: practiceLevelResult.level,
-              aiAnalysis: aiAnalysisPayload,
+              practice_focus: practiceFocus,
+              recommended_exercise: recommendedExercise,
             }),
           ]
         );
@@ -743,64 +895,92 @@ export async function runSpeechAnalysisPipeline({
         console.warn("Corsair sync notice:", auditErr.message);
       }
     } catch (poolPersistErr: any) {
-      console.warn("[STAGE_6_POOL_FALLBACK] Postgres pool persistence failed, falling back to Supabase SDK:", poolPersistErr.message);
+      console.warn("[STAGE_7_POOL_FALLBACK] Postgres pool persistence failed, falling back to Supabase SDK:", poolPersistErr.message);
     }
   }
 
   if (!persistedViaPool) {
-    // Supabase JS SDK direct upsert
-    await supabase.from("speech_metrics").upsert({
-      session_id: sessionId,
-      repetitions: finalMetrics.repetitions,
-      pauses: finalMetrics.pauses,
-      prolongations: finalMetrics.prolongations,
-      speech_rate: finalMetrics.speech_rate,
-    }, { onConflict: "session_id" });
+    await supabase.from("speech_metrics").upsert(
+      {
+        session_id: sessionId,
+        repetitions: finalMetrics.repetitions,
+        pauses: finalMetrics.pauses,
+        prolongations: finalMetrics.prolongations,
+        blocks: finalMetrics.blocks,
+        sound_repetitions: acousticResult.soundRepetitionsCount,
+        syllable_repetitions: acousticResult.syllableRepetitionsCount,
+        word_repetitions: 0,
+        interjections: 0,
+        speech_rate: null,
+        model_version: acousticResult.modelVersion,
+      },
+      { onConflict: "session_id" }
+    );
 
-    await supabase.from("ai_observations").upsert({
-      session_id: sessionId,
-      observation: observationText,
-      observation_text: observationText,
-      transcript,
-      ai_analysis: aiAnalysisPayload,
-      practice_focus: geminiResult.practiceFocus,
-      recommended_exercise: geminiResult.recommendedExercise,
-      recommended_duration: geminiResult.recommendedDurationMinutes,
-      patient_feedback: geminiResult.patientFeedback,
-      slp_summary: geminiResult.slpSummary,
-      recommendation_reason: geminiResult.recommendationReason,
-      ai_model: geminiResult.modelUsed,
-      processing_model: processingModel,
-      transcription_provider: transcriptionProvider,
-      ai_confidence: geminiResult.confidence,
-    }, { onConflict: "session_id" });
+    await supabase.from("ai_observations").upsert(
+      {
+        session_id: sessionId,
+        observation: observationText,
+        observation_text: observationText,
+        transcript: null,
+        ai_analysis: aiAnalysisPayload,
+        practice_focus: practiceFocus,
+        recommended_exercise: recommendedExercise,
+        recommended_duration: recommendedDuration,
+        patient_feedback: patientFeedback,
+        slp_summary: slpSummary,
+        recommendation_reason: recommendationReason,
+        ai_model: aiModelLabel,
+        processing_model: processingModelLabel,
+        transcription_provider: null,
+        ai_confidence: acousticResult.confidenceAvailable ? acousticResult.confidenceScore : null,
+      },
+      { onConflict: "session_id" }
+    );
 
-    await supabase.from("sessions").update({
-      review_status: "READY_FOR_REVIEW",
-      analysis_status: "completed",
-      practice_level: practiceLevelResult.level,
-      analyzed_at: new Date().toISOString(),
-      duration: authoritativeDuration,
-      transcript,
-      ai_analysis: aiAnalysisPayload,
-      practice_focus: geminiResult.practiceFocus,
-      recommended_exercise: geminiResult.recommendedExercise,
-      recommended_duration: geminiResult.recommendedDurationMinutes,
-    }).eq("id", sessionId);
+    await supabase
+      .from("sessions")
+      .update({
+        review_status: "READY_FOR_REVIEW",
+        analysis_status: "completed",
+        practice_level: practiceLevelResult.level,
+        analyzed_at: new Date().toISOString(),
+        duration: authoritativeDuration,
+        transcript: null,
+        ai_analysis: aiAnalysisPayload,
+        practice_focus: practiceFocus,
+        recommended_exercise: recommendedExercise,
+        recommended_duration: recommendedDuration,
+      })
+      .eq("id", sessionId);
   }
 
-  console.log(`[PIPELINE_SUCCESS] Successfully analyzed and saved session ${sessionId}`);
+  console.log(`[PIPELINE_SUCCESS] Successfully analyzed raw audio and saved session ${sessionId} (feedbackStatus=${feedbackStatus})`);
 
   return {
     success: true,
     sessionId,
-    transcript,
+    pipelineMode: "direct_audio",
+    transcript: null,
+    audioDurationSec: acousticResult.totalDurationSec,
+    processingStatus: acousticResult.processingStatus,
+    feedbackStatus,
+    aiFeedbackAvailable,
     speechMetrics: {
-      speechRate: finalMetrics.speech_rate,
+      speechRate: null,
       pauses: finalMetrics.pauses,
       possibleRepetitions: finalMetrics.repetitions,
       possibleProlongations: finalMetrics.prolongations,
+      possibleBlocks: finalMetrics.blocks,
     },
+    detectedAcousticPatterns: acousticResult.events,
+    pauseMeasurements: acousticResult.pauseMetrics,
+    speechTiming: acousticResult.speechTiming,
+    speechTimingObservations: acousticResult.speechTimingObservations,
+    spectralFeatures: acousticResult.spectralFeatures,
+    modelPrediction: acousticResult.modelPrediction || null,
+    confidenceAvailable: acousticResult.confidenceAvailable,
+    confidenceScore: acousticResult.confidenceScore,
     aiAnalysis: aiAnalysisPayload,
     practiceLevel: practiceLevelResult.level,
     observation: observationText,

@@ -8,12 +8,14 @@ import {
   Loader2,
   RotateCcw,
   FileText,
+  MessageSquare,
 } from "lucide-react";
 import { AudioPlayer } from "../../components/AudioPlayer";
 import { Button } from "../../components/ui/Button";
 import { useAuth } from "../../contexts/AuthContext";
 import { supabase } from "../../lib/supabase";
 import { formatDuration } from "../../lib/utils";
+import { extractSlpReviewDecision } from "../../services/ai/clinicalAssistantContext";
 import {
   calculateFluencyScore,
   calculateVerifiedSpeakingRate,
@@ -108,7 +110,15 @@ export function SessionResultPage() {
   const [metrics, setMetrics] = useState<any>(null);
   const [observation, setObservation] = useState<any>(null);
   const [aiAnalysis, setAiAnalysis] = useState<any>(null);
+  const [clinicianNote, setClinicianNote] = useState<any>(null);
   const [previousFluency, setPreviousFluency] = useState<FluencyScoreResult | null>(null);
+  const [previousSummary, setPreviousSummary] = useState<{
+    durationSec: number;
+    activeSpeechSec: number | null;
+    repCount: number;
+    prolCount: number;
+    blockCount: number;
+  } | null>(null);
   const [retrying, setRetrying] = useState(false);
   const [retryError, setRetryError] = useState<string | null>(null);
   const [analysisTimeout, setAnalysisTimeout] = useState(false);
@@ -118,10 +128,16 @@ export function SessionResultPage() {
       if (!silent) setLoading(true);
       if (!sessionId) throw new Error("No session ID provided.");
 
-      const [sessionRes, metricsRes, obsRes] = await Promise.all([
+      const [sessionRes, metricsRes, obsRes, noteRes] = await Promise.all([
         (supabase.from("sessions") as any).select("*").eq("id", sessionId).single(),
         (supabase.from("speech_metrics") as any).select("*").eq("session_id", sessionId).maybeSingle(),
         (supabase.from("ai_observations") as any).select("*").eq("session_id", sessionId).maybeSingle(),
+        (supabase.from("clinician_notes") as any)
+          .select("*")
+          .eq("session_id", sessionId)
+          .order("updated_at", { ascending: false })
+          .limit(1)
+          .maybeSingle(),
       ]);
 
       if (sessionRes.error) throw sessionRes.error;
@@ -147,6 +163,8 @@ export function SessionResultPage() {
         setObservation(null);
         setAiAnalysis(currentSession?.ai_analysis || null);
       }
+
+      setClinicianNote(noteRes.data || null);
 
       // Load immediately preceding comparable completed session for the same user
       if (currentSession?.user_id && currentSession?.created_at) {
@@ -204,7 +222,10 @@ export function SessionResultPage() {
               prevAi?.processingStatus === "insufficient_evidence" ||
               prevAi?.acousticAnalysis?.processingStatus === "insufficient_evidence";
 
-            const prevActiveSec = prevAi?.acousticAnalysis?.activeSpeechDurationSec;
+            const prevActiveSec =
+              prevAi?.speechTiming?.activeSpeechDurationSec ??
+              prevAi?.acousticAnalysis?.activeSpeechDurationSec ??
+              null;
             const prevConfidence =
               typeof prevAi?.confidence === "number"
                 ? prevAi.confidence
@@ -218,7 +239,7 @@ export function SessionResultPage() {
               hasMetrics: prevMetrics !== null || prevAi !== null,
               durationSec: Number(prevSession.duration) || 0,
               wordCount: prevWordCount,
-              activeSpeechDurationSec: prevActiveSec,
+              activeSpeechDurationSec: prevActiveSec ?? undefined,
               repCount: prevPatterns.repCount,
               prolCount: prevPatterns.prolCount,
               blockCount: prevPatterns.blockCount,
@@ -226,15 +247,25 @@ export function SessionResultPage() {
               exerciseId: prevSession.exercise_id,
             });
             setPreviousFluency(prevScore);
+            setPreviousSummary({
+              durationSec: Number(prevSession.duration) || 0,
+              activeSpeechSec: typeof prevActiveSec === "number" ? prevActiveSec : null,
+              repCount: prevPatterns.repCount,
+              prolCount: prevPatterns.prolCount,
+              blockCount: prevPatterns.blockCount,
+            });
           } else {
             setPreviousFluency(null);
+            setPreviousSummary(null);
           }
         } catch (prevErr) {
           console.warn("Could not load previous session for comparison:", prevErr);
           setPreviousFluency(null);
+          setPreviousSummary(null);
         }
       } else {
         setPreviousFluency(null);
+        setPreviousSummary(null);
       }
     } catch (err: any) {
       console.error(err);
@@ -418,12 +449,22 @@ export function SessionResultPage() {
   });
 
   const durationSec = Number(session?.duration) || 0;
-  const activeSpeechDurationSec = aiAnalysis?.acousticAnalysis?.activeSpeechDurationSec;
+  const speechTiming = aiAnalysis?.speechTiming || aiAnalysis?.acousticAnalysis?.speechTiming || null;
+  const pauseMeasurements = aiAnalysis?.pauseMeasurements || aiAnalysis?.acousticAnalysis?.pauseMetrics || aiAnalysis?.pauses?.metrics || null;
+  const activeSpeechDurationSec =
+    speechTiming?.activeSpeechDurationSec ??
+    aiAnalysis?.acousticAnalysis?.activeSpeechDurationSec ??
+    null;
+  const pauseCount = Number(pauseMeasurements?.pauseCount ?? metrics?.pauses ?? aiAnalysis?.pauses?.count ?? 0) || 0;
+  const isDirectAudioMode =
+    aiAnalysis?.pipelineMode === "direct_audio" ||
+    aiAnalysis?.acousticAnalysis?.pipelineMode === "direct_audio" ||
+    speechTiming !== null;
 
   const verifiedRate = calculateVerifiedSpeakingRate({
     wordCount: rawWordCount,
     durationSec,
-    activeSpeechDurationSec,
+    activeSpeechDurationSec: activeSpeechDurationSec ?? undefined,
     storedWpm: metrics?.speech_rate ? Number(metrics.speech_rate) : aiAnalysis?.speechRate?.wpm,
   });
 
@@ -440,7 +481,7 @@ export function SessionResultPage() {
     hasMetrics: metrics !== null || aiAnalysis !== null,
     durationSec,
     wordCount: verifiedRate.reliableWordCount ?? 0,
-    activeSpeechDurationSec,
+    activeSpeechDurationSec: activeSpeechDurationSec ?? undefined,
     repCount,
     prolCount,
     blockCount,
@@ -456,6 +497,7 @@ export function SessionResultPage() {
     isInsufficientEvidence,
     aiAnalysis,
     durationSec,
+    activeSpeechDurationSec,
     wpm: verifiedRate.wpm,
     wordCount: verifiedRate.reliableWordCount,
     repCount,
@@ -463,6 +505,18 @@ export function SessionResultPage() {
     blockCount,
     modelConfidence,
   });
+
+  const slpRev = extractSlpReviewDecision(aiAnalysis, clinicianNote);
+  const isSlpApprovedOrModified = slpRev.decision === "approved" || slpRev.decision === "modified";
+  const effectiveNextExercise = isSlpApprovedOrModified
+    ? slpRev.approvedExercise || aiAnalysis?.recommendedExercise || session?.recommended_exercise
+    : aiAnalysis?.recommendedExercise || session?.recommended_exercise;
+  const effectiveNextFocus = isSlpApprovedOrModified
+    ? slpRev.approvedFocus || aiAnalysis?.practiceFocus || session?.practice_focus
+    : aiAnalysis?.practiceFocus || session?.practice_focus;
+  const effectiveNextDuration = isSlpApprovedOrModified
+    ? slpRev.approvedDuration || aiAnalysis?.recommendedDuration || session?.recommended_duration
+    : aiAnalysis?.recommendedDuration || session?.recommended_duration;
 
   if (isAnalyzing) {
     return (
@@ -509,37 +563,71 @@ export function SessionResultPage() {
       {retryError && <p className="text-xs text-red-600">{retryError}</p>}
 
       {/* 1. PRACTICE SUMMARY */}
-      <section aria-label="Practice Summary" className="grid grid-cols-3 gap-3">
-        <div className="p-4 rounded-2xl border border-slate-200/80 bg-white shadow-2xs">
-          <div className="flex items-center justify-between text-slate-400 mb-1">
-            <span className="text-xs text-slate-500">Duration</span>
-            <Clock className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+      {isDirectAudioMode || verifiedRate.wpm === null ? (
+        <section aria-label="Practice Summary" className="grid grid-cols-3 gap-3">
+          <div className="p-4 rounded-2xl border border-slate-200/80 bg-white shadow-2xs">
+            <div className="flex items-center justify-between text-slate-400 mb-1">
+              <span className="text-xs text-slate-500">Duration</span>
+              <Clock className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+            </div>
+            <p className="text-lg sm:text-xl font-semibold text-slate-900 tabular-nums">
+              {durationSec > 0 ? formatDuration(durationSec) : "00:00"}
+            </p>
           </div>
-          <p className="text-lg sm:text-xl font-semibold text-slate-900 tabular-nums">
-            {durationSec > 0 ? formatDuration(durationSec) : "00:00"}
-          </p>
-        </div>
 
-        <div className="p-4 rounded-2xl border border-slate-200/80 bg-white shadow-2xs">
-          <div className="flex items-center justify-between text-slate-400 mb-1">
-            <span className="text-xs text-slate-500">Speaking Rate</span>
-            <Activity className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+          <div className="p-4 rounded-2xl border border-slate-200/80 bg-white shadow-2xs">
+            <div className="flex items-center justify-between text-slate-400 mb-1">
+              <span className="text-xs text-slate-500">Active Speech</span>
+              <Activity className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+            </div>
+            <p className="text-lg sm:text-xl font-semibold text-slate-900 tabular-nums">
+              {typeof activeSpeechDurationSec === "number" ? `${activeSpeechDurationSec.toFixed(1)}s` : "—"}
+            </p>
           </div>
-          <p className="text-lg sm:text-xl font-semibold text-slate-900 tabular-nums">
-            {verifiedRate.wpm !== null ? `${verifiedRate.wpm} WPM` : "—"}
-          </p>
-        </div>
 
-        <div className="p-4 rounded-2xl border border-slate-200/80 bg-white shadow-2xs">
-          <div className="flex items-center justify-between text-slate-400 mb-1">
-            <span className="text-xs text-slate-500">Words Spoken</span>
-            <FileText className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+          <div className="p-4 rounded-2xl border border-slate-200/80 bg-white shadow-2xs">
+            <div className="flex items-center justify-between text-slate-400 mb-1">
+              <span className="text-xs text-slate-500">Natural Pauses</span>
+              <FileText className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+            </div>
+            <p className="text-lg sm:text-xl font-semibold text-slate-900 tabular-nums">
+              {hasAnalysisCompleted ? pauseCount : "—"}
+            </p>
           </div>
-          <p className="text-lg sm:text-xl font-semibold text-slate-900 tabular-nums">
-            {verifiedRate.reliableWordCount !== null ? verifiedRate.reliableWordCount : "—"}
-          </p>
-        </div>
-      </section>
+        </section>
+      ) : (
+        <section aria-label="Practice Summary" className="grid grid-cols-3 gap-3">
+          <div className="p-4 rounded-2xl border border-slate-200/80 bg-white shadow-2xs">
+            <div className="flex items-center justify-between text-slate-400 mb-1">
+              <span className="text-xs text-slate-500">Duration</span>
+              <Clock className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+            </div>
+            <p className="text-lg sm:text-xl font-semibold text-slate-900 tabular-nums">
+              {durationSec > 0 ? formatDuration(durationSec) : "00:00"}
+            </p>
+          </div>
+
+          <div className="p-4 rounded-2xl border border-slate-200/80 bg-white shadow-2xs">
+            <div className="flex items-center justify-between text-slate-400 mb-1">
+              <span className="text-xs text-slate-500">Speaking Rate</span>
+              <Activity className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+            </div>
+            <p className="text-lg sm:text-xl font-semibold text-slate-900 tabular-nums">
+              {verifiedRate.wpm !== null ? `${verifiedRate.wpm} WPM` : "—"}
+            </p>
+          </div>
+
+          <div className="p-4 rounded-2xl border border-slate-200/80 bg-white shadow-2xs">
+            <div className="flex items-center justify-between text-slate-400 mb-1">
+              <span className="text-xs text-slate-500">Words Spoken</span>
+              <FileText className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+            </div>
+            <p className="text-lg sm:text-xl font-semibold text-slate-900 tabular-nums">
+              {verifiedRate.reliableWordCount !== null ? verifiedRate.reliableWordCount : "—"}
+            </p>
+          </div>
+        </section>
+      )}
 
       {/* 2. YOUR RECORDING */}
       <section aria-label="Your Recording">
@@ -551,60 +639,65 @@ export function SessionResultPage() {
         />
       </section>
 
-      {/* 3. PRACTICE FLUENCY SCORE */}
-      <section
-        aria-label="Practice Fluency Score"
-        className="p-5 rounded-2xl border border-slate-200/80 bg-white shadow-2xs space-y-3"
-      >
-        <div className="flex items-baseline justify-between gap-2">
-          <div>
-            <h2 className="text-sm font-semibold text-slate-900">Practice Fluency Score</h2>
-            <p className="text-[11px] text-slate-400">Non-diagnostic practice indicator</p>
+      {/* 3. PRACTICE FLUENCY SCORE (Legacy transcript sessions only) */}
+      {!isDirectAudioMode && (
+        <section
+          aria-label="Practice Fluency Score"
+          className="p-5 rounded-2xl border border-slate-200/80 bg-white shadow-2xs space-y-3"
+        >
+          <div className="flex items-baseline justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">Practice Fluency Score</h2>
+              <p className="text-[11px] text-slate-400">Non-diagnostic practice indicator</p>
+            </div>
+            <div className="text-right">
+              {fluency.available && fluency.percentage !== null ? (
+                <div className="flex items-baseline gap-2">
+                  <span className="text-xs font-medium text-slate-500">{fluency.status}</span>
+                  <span className="text-2xl font-semibold text-indigo-600 tabular-nums">
+                    {fluency.percentage}%
+                  </span>
+                </div>
+              ) : (
+                <span className="text-sm font-medium text-slate-400">Score unavailable</span>
+              )}
+            </div>
           </div>
-          <div className="text-right">
-            {fluency.available && fluency.percentage !== null ? (
-              <div className="flex items-baseline gap-2">
-                <span className="text-xs font-medium text-slate-500">{fluency.status}</span>
-                <span className="text-2xl font-semibold text-indigo-600 tabular-nums">
-                  {fluency.percentage}%
-                </span>
-              </div>
-            ) : (
-              <span className="text-sm font-medium text-slate-400">Score unavailable</span>
+
+          <div className="h-2 w-full bg-slate-100 rounded-full overflow-hidden">
+            {fluency.available && fluency.percentage !== null && (
+              <div
+                className="h-full bg-indigo-600 rounded-full transition-all duration-300"
+                style={{ width: `${fluency.percentage}%` }}
+              />
             )}
           </div>
-        </div>
 
-        <div className="h-2 w-full bg-slate-100 rounded-full overflow-hidden">
-          {fluency.available && fluency.percentage !== null && (
-            <div
-              className="h-full bg-indigo-600 rounded-full transition-all duration-300"
-              style={{ width: `${fluency.percentage}%` }}
-            />
+          {comparison && (
+            <p
+              className={`text-xs font-medium ${
+                comparison.direction === "up"
+                  ? "text-emerald-600"
+                  : comparison.direction === "down"
+                  ? "text-amber-600"
+                  : "text-slate-500"
+              }`}
+            >
+              {comparison.text}
+            </p>
           )}
-        </div>
-
-        {comparison && (
-          <p
-            className={`text-xs font-medium ${
-              comparison.direction === "up"
-                ? "text-emerald-600"
-                : comparison.direction === "down"
-                ? "text-amber-600"
-                : "text-slate-500"
-            }`}
-          >
-            {comparison.text}
-          </p>
-        )}
-      </section>
+        </section>
+      )}
 
       {/* 4. SPEECH PATTERNS (Repetitions, Prolongations, Possible Blocks) */}
       <section
         aria-label="Speech Patterns"
         className="p-5 rounded-2xl border border-slate-200/80 bg-white shadow-2xs space-y-3"
       >
-        <h2 className="text-sm font-semibold text-slate-900">Speech Patterns</h2>
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold text-slate-900">Speech Pattern Indicators</h2>
+          <span className="text-[11px] text-slate-400">Non-diagnostic acoustic summary</span>
+        </div>
         <div className="grid grid-cols-3 gap-3">
           <div className="p-3.5 rounded-xl bg-slate-50/80">
             <span className="text-xs text-slate-500 block">Repetitions</span>
@@ -627,16 +720,87 @@ export function SessionResultPage() {
             </span>
           </div>
         </div>
+        {isDirectAudioMode && previousSummary && (
+          <p className="text-xs text-slate-500 pt-1">
+            Prior practice session: {formatDuration(previousSummary.durationSec)}
+            {previousSummary.activeSpeechSec !== null ? ` (${previousSummary.activeSpeechSec.toFixed(1)}s active)` : ""}
+            {" · "}Rep {previousSummary.repCount} · Prol {previousSummary.prolCount} · Blocks {previousSummary.blockCount}
+          </p>
+        )}
       </section>
 
       {/* YOUR PRACTICE FEEDBACK */}
       <section
         aria-label="Your Practice Feedback"
-        className="p-5 rounded-2xl border border-slate-200/80 bg-white shadow-2xs space-y-2"
+        className="p-5 rounded-2xl border border-slate-200/80 bg-white shadow-2xs space-y-2.5"
       >
-        <h2 className="text-sm font-semibold text-slate-900">Your Practice Feedback</h2>
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold text-slate-900">Your Practice Feedback</h2>
+          <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
+            AI-Generated Guidance
+          </span>
+        </div>
         <p className="text-sm text-slate-600 leading-relaxed">{practiceFeedbackText}</p>
+        {hasAnalysisCompleted &&
+          aiAnalysis?.patientFriendlyExplanation &&
+          aiAnalysis.patientFriendlyExplanation !== practiceFeedbackText && (
+            <p className="text-xs text-slate-500 leading-relaxed pt-1 border-t border-slate-100">
+              {aiAnalysis.patientFriendlyExplanation}
+            </p>
+          )}
+        {hasAnalysisCompleted &&
+          (slpRev.decision === "rejected" ? (
+            <div className="pt-2 border-t border-slate-100 text-xs text-slate-500 italic">
+              Your clinician has reviewed this session and is guiding your next practice focus directly below.
+            </div>
+          ) : (
+            effectiveNextExercise &&
+            aiAnalysis?.feedbackStatus !== "unavailable" && (
+              <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="text-slate-600">
+                  {isSlpApprovedOrModified ? "SLP-Approved Next Practice: " : "Suggested Next Practice: "}
+                  <strong className="font-semibold text-slate-900">{effectiveNextExercise}</strong>
+                  {effectiveNextDuration ? ` (${effectiveNextDuration} min)` : ""}
+                </span>
+                {effectiveNextFocus && (
+                  <span className="text-indigo-600 font-medium">{effectiveNextFocus}</span>
+                )}
+              </div>
+            )
+          ))}
       </section>
+
+      {/* SLP CLINICAL REVIEW & FEEDBACK */}
+      {(clinicianNote || slpRev.decision !== "pending") && (
+        <section
+          aria-label="SLP Clinical Feedback"
+          className="p-5 rounded-2xl border border-teal-200 bg-teal-50/50 shadow-2xs space-y-2.5"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold text-teal-950 flex items-center gap-2">
+              <MessageSquare className="w-4 h-4 text-teal-600" />
+              Clinician Review & Guidance
+            </h2>
+            <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-teal-100 text-teal-800">
+              {slpRev.decision === "modified"
+                ? "SLP Modified & Reviewed"
+                : slpRev.decision === "approved"
+                ? "SLP Approved & Reviewed"
+                : "Reviewed by SLP"}
+            </span>
+          </div>
+          {slpRev.slpGuidance && (
+            <p className="text-xs font-medium text-teal-900 bg-white/80 p-2.5 rounded-lg border border-teal-100">
+              {slpRev.slpGuidance}
+            </p>
+          )}
+          {clinicianNote?.note && (
+            <p className="text-sm text-teal-950 leading-relaxed whitespace-pre-wrap">
+              {clinicianNote.note}
+            </p>
+          )}
+        </section>
+      )}
 
       {/* START PRACTICE AGAIN BUTTON */}
       <div className="pt-1">

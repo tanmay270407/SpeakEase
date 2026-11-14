@@ -43,6 +43,7 @@ export const corsairClient = createCorsair({
       endpoints: {
         get_patients: async () => ({ patients: [] }),
         get_sessions: async () => ({ sessions: [] }),
+        get_session_analysis: async () => ({ session: null }),
         get_patient_summary: async () => ({ summary: null }),
         get_connection_requests: async () => ({ requests: [], count: 0 }),
         get_exercises_catalog: async () => ({ exercises: [], count: 0 }),
@@ -52,8 +53,9 @@ export const corsairClient = createCorsair({
       },
       endpointMeta: {
         get_patients: { description: "Get a list of active patients assigned to the authenticated SLP. Can filter by practice activity (practiced_today, inactive)." },
-        get_sessions: { description: "Get recent patient speech sessions for the SLP's connected patients. Can filter by patient name, review status, or date." },
-        get_patient_summary: { description: "Summarize a patient's recent practice sessions, speech fluency metrics, AI observations, and notes." },
+        get_sessions: { description: "Get recent patient direct-audio and legacy speech sessions for the SLP's connected patients, including acoustic timing, pause metrics, pattern indicators, Groq observations, Gemini feedback, and SLP review status." },
+        get_session_analysis: { description: "Get detailed direct-audio acoustic measurements, pause metrics, spectral features, Groq observations, Gemini practice recommendations, and SLP review status for a specific authorized session (never returns raw audio)." },
+        get_patient_summary: { description: "Summarize a patient's historical practice sessions, direct-audio timing and pause averages, acoustic indicator counts, AI interpretations, and clinician notes." },
         get_connection_requests: { description: "Get incoming or past patient connection requests sent to the authenticated SLP." },
         get_exercises_catalog: { description: "Browse or search exercises in the clinical exercise library." },
         create_exercise: { description: "Create a new exercise routine in the Exercise Library as an AI Draft requiring SLP review." },
@@ -77,6 +79,12 @@ export const corsairClient = createCorsair({
             limit: z.number().optional().describe("Number of sessions to return (default 10)")
           }), 
           output: z.any() 
+        },
+        get_session_analysis: {
+          input: z.object({
+            session_id: z.string().describe("UUID of the authorized patient practice session to inspect")
+          }),
+          output: z.any()
         },
         get_patient_summary: {
           input: z.object({

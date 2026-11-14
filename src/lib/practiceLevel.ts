@@ -21,6 +21,7 @@ export function calculatePracticeLevel(metrics?: {
   repetitions?: number | null;
   pauses?: number | null;
   prolongations?: number | null;
+  blocks?: number | null;
   speech_rate?: number | string | null;
   duration?: number | null;
   wordCount?: number | null;
@@ -34,9 +35,8 @@ export function calculatePracticeLevel(metrics?: {
   }
 
   const duration = Number(metrics.duration) || 0;
-  const wordCount = Number(metrics.wordCount) || 0;
-  
-  // Insufficient audio or word evidence check
+
+  // Insufficient audio evidence check
   if (duration > 0 && duration < 3) {
     return {
       level: 'Not enough data yet',
@@ -46,20 +46,16 @@ export function calculatePracticeLevel(metrics?: {
   }
 
   const rep = Number(metrics.repetitions) || 0;
-  const pause = Number(metrics.pauses) || 0;
   const prol = Number(metrics.prolongations) || 0;
+  const blk = Number(metrics.blocks) || 0;
   const rate = Number(metrics.speech_rate) || 0;
 
-  // Base score is 4 (Strong Progress)
+  // Base score is 4 (Strong Progress). Natural pauses never penalize score.
   let score = 4;
 
-  if (rep >= 4 || prol >= 3) {
+  if (rep >= 4 || prol >= 3 || blk >= 2) {
     score -= 2;
-  } else if (rep >= 2 || prol >= 1) {
-    score -= 1;
-  }
-
-  if (pause >= 6) {
+  } else if (rep >= 2 || prol >= 1 || blk >= 1) {
     score -= 1;
   }
 
@@ -86,14 +82,14 @@ export function calculatePracticeLevel(metrics?: {
       return {
         level: 'Developing',
         score: 2,
-        description: 'Consistent practice will help build pacing and reduce pauses.'
+        description: 'Consistent practice will help build relaxed transitions and steady speech flow.'
       };
     case 1:
     default:
       return {
         level: 'Needs Practice',
         score: 1,
-        description: 'Focus on relaxed breathing and taking your time between sentences.'
+        description: 'Focus on relaxed breathing and gentle vocal onset between sentences.'
       };
   }
 }

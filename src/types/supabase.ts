@@ -84,6 +84,12 @@ export interface Session {
   exercise_id: string | null;
   duration: number;
   review_status: ReviewStatus;
+  analysis_status?: string | null;
+  practice_level?: string | null;
+  practice_focus?: string | null;
+  recommended_exercise?: string | null;
+  recommended_duration?: number | null;
+  ai_analysis?: any;
   created_at: string;
 }
 
@@ -93,6 +99,10 @@ export interface SpeechMetric {
   repetitions: number;
   pauses: number;
   prolongations: number;
+  blocks?: number | null;
+  sound_repetitions?: number | null;
+  syllable_repetitions?: number | null;
+  model_version?: string | null;
   speech_rate: number | null;
   created_at: string;
 }
@@ -101,6 +111,13 @@ export interface AIObservation {
   id: string;
   session_id: string;
   observation: string;
+  observation_text?: string | null;
+  ai_analysis?: any;
+  practice_focus?: string | null;
+  recommended_exercise?: string | null;
+  recommended_duration?: number | null;
+  patient_feedback?: string | null;
+  slp_summary?: string | null;
   created_at: string;
 }
 
@@ -136,6 +153,7 @@ export interface ClinicianNote {
   session_id: string;
   clinician_id: string;
   note: string;
+  slp_decision?: any;
   created_at: string;
   updated_at: string;
 }

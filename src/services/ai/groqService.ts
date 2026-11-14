@@ -259,3 +259,273 @@ function fallbackLocalParser(
     provider: "fallback",
   };
 }
+
+import { isClinicallySafeText } from "../../lib/practiceFluency";
+import type {
+  AcousticPauseMetrics,
+  AcousticSpeechTiming,
+  AcousticSpectralFeatures,
+  DetailedSpeechEvent,
+} from "./acousticAudioAnalyzer";
+import type { PythonMLModelPredictionSummary } from "./stammeringDetectionClient";
+
+export interface DirectAudioGroqInput {
+  audioDurationSec: number;
+  processingStatus: "completed" | "insufficient_evidence" | "error";
+  audioQualityWarnings: string[];
+  pauseMetrics: AcousticPauseMetrics;
+  speechTiming: AcousticSpeechTiming;
+  speechTimingObservations: string[];
+  spectralFeatures: AcousticSpectralFeatures;
+  detectedAcousticPatterns: DetailedSpeechEvent[];
+  counts: {
+    repetitions: number;
+    soundRepetitions: number;
+    syllableRepetitions: number;
+    prolongations: number;
+    possibleBlocks: number;
+    naturalPauses: number;
+  };
+  modelPrediction?: PythonMLModelPredictionSummary | null;
+  exerciseTitle?: string | null;
+}
+
+export interface DirectAudioStructuredObservation {
+  category: "timing" | "pauses" | "acoustic_patterns" | "spectral" | "ml_model" | "quality";
+  observation: string;
+  evidenceType: "measured" | "indicator";
+}
+
+export interface DirectAudioGroqResult {
+  ok: boolean;
+  provider: "groq" | "none";
+  model: string | null;
+  patternSummary: string | null;
+  structuredObservations: DirectAudioStructuredObservation[];
+  potentialPracticeFocusAreas: string[];
+  conciseFeedback: string | null;
+  slpReviewNotes: string | null;
+  errorReason?: string;
+}
+
+const GROQ_DIRECT_AUDIO_MODELS = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"];
+
+/**
+ * Groq Fast AI Processing Layer for Direct-Audio Analysis.
+ * Processes structured pause metrics, speech timing, spectral features,
+ * detected acoustic pattern indicators, audio duration, and supported ML predictions
+ * WITHOUT Speech-to-Text transcription or fabricating measurements.
+ *
+ * Returns `{ ok: false, provider: "none" }` if GROQ_API_KEY is missing or the API fails —
+ * never fabricates feedback locally.
+ */
+export async function processDirectAudioWithGroq(
+  input: DirectAudioGroqInput
+): Promise<DirectAudioGroqResult> {
+  const apiKey = process.env.GROQ_API_KEY?.trim();
+  if (!apiKey || apiKey === "YOUR_GROQ_API_KEY") {
+    console.warn("[groq_direct_audio_notice] GROQ_API_KEY is not configured; skipping Groq processing.");
+    return {
+      ok: false,
+      provider: "none",
+      model: null,
+      patternSummary: null,
+      structuredObservations: [],
+      potentialPracticeFocusAreas: [],
+      conciseFeedback: null,
+      slpReviewNotes: null,
+      errorReason: "GROQ_API_KEY is not configured.",
+    };
+  }
+
+  // Strictly structured acoustic payload — NO raw audio bytes and NO transcript fields
+  const structuredPayload = {
+    audioDurationSec: input.audioDurationSec,
+    processingStatus: input.processingStatus,
+    exerciseTitle: input.exerciseTitle || "General Speech Practice",
+    audioQualityWarnings: input.audioQualityWarnings,
+    pauseMetrics: input.pauseMetrics,
+    speechTiming: input.speechTiming,
+    speechTimingObservations: input.speechTimingObservations,
+    spectralFeatures: input.spectralFeatures,
+    counts: input.counts,
+    detectedAcousticPatterns: input.detectedAcousticPatterns.slice(0, 15).map((ev) => ({
+      type: ev.type,
+      category: ev.category,
+      startTimeSec: ev.startTime,
+      endTimeSec: ev.endTime,
+      durationSec: ev.duration,
+      detectionMethod: ev.detectionMethod,
+      confidence: ev.confidence,
+      reviewStatus: ev.reviewStatus,
+      evidence: ev.evidence,
+    })),
+    modelPrediction: input.modelPrediction
+      ? {
+          supported: input.modelPrediction.supported,
+          status: input.modelPrediction.status,
+          modelName: input.modelPrediction.model_name || null,
+          processedWindows: input.modelPrediction.processed_windows ?? 0,
+          predictedLabels: input.modelPrediction.predicted_labels || [],
+          maxModelScores: input.modelPrediction.max_model_scores || {},
+          calibratedConfidenceAvailable: input.modelPrediction.calibrated_confidence_available,
+          note: input.modelPrediction.note || input.modelPrediction.reason || null,
+        }
+      : null,
+  };
+
+  const systemPrompt = `You are a fast clinical-support speech signal structuring assistant for SpeakEase.
+Analyze ONLY the provided structured acoustic and ML direct-audio measurements. Respond strictly with valid JSON.
+
+CLINICAL SAFETY & DATA INTEGRITY RULES:
+1. SpeakEase is a non-diagnostic speech-support platform. NEVER diagnose a speech disorder or classify severity.
+2. NEVER generate, assume, or reference a speech transcript or WPM (there is no transcript).
+3. NEVER invent measurements, timestamps, counts, or predictions beyond what is in the input JSON.
+4. NEVER claim improvement or regression (there is no prior-session comparison in this payload).
+5. Present heuristic acoustic indicators (repetitions, prolongations, possible_block) as unconfirmed indicators requiring SLP validation, NOT confirmed clinical stuttering events.
+6. Natural pauses must NOT be penalized or framed as errors.
+7. Flag uncertain findings (such as possible_block, low SNR, insufficient evidence, or uncalibrated ML window scores) for SLP review.`;
+
+  const userPrompt = `Summarize and structure these direct-audio speech analysis results:
+${JSON.stringify(structuredPayload, null, 2)}
+
+Return a valid JSON object with this exact schema:
+{
+  "patternSummary": "<concise 1-2 sentence objective summary of observed timing, pauses, and acoustic pattern indicators>",
+  "structuredObservations": [
+    {
+      "category": "<one of: timing, pauses, acoustic_patterns, spectral, ml_model, quality>",
+      "observation": "<1 short factual sentence grounded strictly in input values>",
+      "evidenceType": "<measured or indicator>"
+    }
+  ],
+  "potentialPracticeFocusAreas": ["<1 to 3 short, supportive focus areas grounded in observed patterns, e.g. 'Gentle Vocal Onset', 'Continuous Breath Support', 'Steady Phrase Pacing'>"],
+  "conciseFeedback": "<1-2 concise, patient-friendly non-diagnostic sentences highlighting observed effort/timing and any gentle practice focus>",
+  "slpReviewNotes": "<1 short objective note for the SLP summarizing uncertain acoustic/ML indicators needing clinical validation>"
+}`;
+
+  let lastErrorReason = "Groq API request failed.";
+
+  for (const modelName of GROQ_DIRECT_AUDIO_MODELS) {
+    try {
+      const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: modelName,
+          messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: userPrompt },
+          ],
+          response_format: { type: "json_object" },
+          temperature: 0.15,
+          max_tokens: 550,
+        }),
+        signal: AbortSignal.timeout(6000),
+      });
+
+      if (!res.ok) {
+        lastErrorReason = `Groq HTTP ${res.status} on ${modelName}`;
+        console.warn(`[groq_direct_audio_notice] Model '${modelName}' returned HTTP ${res.status}`);
+        if (res.status === 401 || res.status === 403) {
+          break;
+        }
+        continue;
+      }
+
+      const data: any = await res.json();
+      const rawContent = data?.choices?.[0]?.message?.content;
+      if (!rawContent || typeof rawContent !== "string") {
+        lastErrorReason = `Empty content returned by ${modelName}`;
+        continue;
+      }
+
+      const jsonMatch = rawContent.match(/\{[\s\S]*\}/);
+      const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : rawContent);
+
+      const patternSummary =
+        typeof parsed.patternSummary === "string" ? parsed.patternSummary.trim() : "";
+      const conciseFeedback =
+        typeof parsed.conciseFeedback === "string" ? parsed.conciseFeedback.trim() : "";
+      const slpReviewNotes =
+        typeof parsed.slpReviewNotes === "string" ? parsed.slpReviewNotes.trim() : "";
+
+      if (
+        !isClinicallySafeText(patternSummary, { allowHistoryClaim: false }) ||
+        !isClinicallySafeText(conciseFeedback, { allowHistoryClaim: false })
+      ) {
+        lastErrorReason = `Groq output failed clinical safety validation on ${modelName}`;
+        console.warn(`[groq_direct_audio_notice] ${lastErrorReason}`);
+        continue;
+      }
+
+      const allowedCategories = new Set([
+        "timing",
+        "pauses",
+        "acoustic_patterns",
+        "spectral",
+        "ml_model",
+        "quality",
+      ]);
+      const structuredObservations: DirectAudioStructuredObservation[] = Array.isArray(
+        parsed.structuredObservations
+      )
+        ? parsed.structuredObservations
+            .filter(
+              (item: any) =>
+                item &&
+                typeof item.observation === "string" &&
+                item.observation.trim().length > 0 &&
+                isClinicallySafeText(item.observation.trim(), { allowHistoryClaim: false })
+            )
+            .slice(0, 8)
+            .map((item: any) => ({
+              category: allowedCategories.has(item.category) ? item.category : "timing",
+              observation: item.observation.trim(),
+              evidenceType: item.evidenceType === "indicator" ? "indicator" : "measured",
+            }))
+        : [];
+
+      const potentialPracticeFocusAreas: string[] = Array.isArray(parsed.potentialPracticeFocusAreas)
+        ? parsed.potentialPracticeFocusAreas
+            .filter((s: any) => typeof s === "string" && s.trim().length >= 3 && s.trim().length <= 80)
+            .map((s: string) => s.trim())
+            .slice(0, 3)
+        : [];
+
+      console.log(`[groq_direct_audio_completed] Structured acoustic summary generated via ${modelName}.`);
+      return {
+        ok: true,
+        provider: "groq",
+        model: modelName,
+        patternSummary,
+        structuredObservations,
+        potentialPracticeFocusAreas,
+        conciseFeedback,
+        slpReviewNotes:
+          slpReviewNotes && isClinicallySafeText(slpReviewNotes, { allowHistoryClaim: false })
+            ? slpReviewNotes
+            : null,
+      };
+    } catch (err: any) {
+      lastErrorReason = err?.name === "TimeoutError" ? `Groq timeout on ${modelName}` : `Groq error on ${modelName}`;
+      console.warn(`[groq_direct_audio_notice] ${lastErrorReason}:`, err?.message || "request failed");
+    }
+  }
+
+  return {
+    ok: false,
+    provider: "none",
+    model: null,
+    patternSummary: null,
+    structuredObservations: [],
+    potentialPracticeFocusAreas: [],
+    conciseFeedback: null,
+    slpReviewNotes: null,
+    errorReason: lastErrorReason,
+  };
+}
+

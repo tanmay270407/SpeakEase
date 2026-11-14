@@ -35,8 +35,9 @@ export function SLPAssistant() {
   ];
 
   const suggestedQuestions = [
+    "Which patients have possible blocks or need review?",
+    "Summarize recent direct-audio speech observations and practice suggestions.",
     "Do I have any patient connection requests?",
-    "Which patients need review?",
     "Who hasn't practiced this week?",
     "Show recent sessions."
   ];

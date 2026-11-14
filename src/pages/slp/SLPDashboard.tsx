@@ -69,6 +69,11 @@ export function SLPDashboard() {
               created_at,
               duration,
               review_status,
+              analysis_status,
+              practice_focus,
+              recommended_exercise,
+              recommended_duration,
+              ai_analysis,
               user_id,
               exercise_id,
               exercises ( name ),
@@ -118,9 +123,20 @@ export function SLPDashboard() {
             const transcript = sess.transcript || o?.transcript || ai?.transcript || m?.transcript || "";
             const wordCount = extractReliableSpokenWordCount({ transcriptText: transcript, aiWordCount: ai?.speechRate?.wordCount });
             const dur = Number(sess.duration) || 0;
+            const activeSpeechSec =
+              ai?.speechTiming?.activeSpeechDurationSec ??
+              ai?.acousticAnalysis?.activeSpeechDurationSec ??
+              null;
+            const pauseCount =
+              Number(ai?.pauseMeasurements?.pauseCount ?? m?.pauses ?? ai?.pauses?.count ?? 0) || 0;
+            const isDirectAudio =
+              ai?.pipelineMode === 'direct_audio' ||
+              ai?.acousticAnalysis?.pipelineMode === 'direct_audio' ||
+              activeSpeechSec !== null;
             const verified = calculateVerifiedSpeakingRate({
               wordCount,
               durationSec: dur,
+              activeSpeechDurationSec: activeSpeechSec ?? undefined,
               storedWpm: m?.speech_rate ? Number(m.speech_rate) : ai?.speechRate?.wpm,
             });
             const fluency = calculateFluencyScore({
@@ -129,6 +145,7 @@ export function SLPDashboard() {
               hasMetrics: m !== undefined || ai !== null,
               durationSec: dur,
               wordCount: verified.reliableWordCount ?? 0,
+              activeSpeechDurationSec: activeSpeechSec ?? undefined,
               repCount: patterns.repCount,
               prolCount: patterns.prolCount,
               blockCount: patterns.blockCount,
@@ -141,12 +158,18 @@ export function SLPDashboard() {
               patientName: sess.profiles?.full_name || 'Patient',
               exerciseTitle: sess.exercises?.name || (sess.exercise_id ? getExerciseDetailsById(sess.exercise_id)?.title || 'Exercise Routine' : 'Practice Session'),
               duration: dur,
+              isDirectAudio,
+              activeSpeechSec: typeof activeSpeechSec === 'number' ? activeSpeechSec : null,
+              pauseCount,
               wpm: verified.wpm,
               fluencyPercentage: fluency.available ? fluency.percentage : null,
               fluencyStatus: fluency.status,
               repCount: patterns.repCount,
               prolCount: patterns.prolCount,
               blockCount: patterns.blockCount,
+              suggestedExercise: sess.recommended_exercise || ai?.recommendedExercise || null,
+              slpDecision: ai?.slpReview?.decision || 'pending',
+              reviewStatus: sess.review_status,
             };
           });
           setSpeechMetrics(formattedMetrics);
@@ -436,8 +459,8 @@ export function SLPDashboard() {
         <Card className="border-slate-200 shadow-sm overflow-hidden flex flex-col h-[380px] sm:h-[400px]">
           <CardHeader className="shrink-0 border-b border-slate-100 py-4 px-6 bg-slate-50/50 flex flex-row items-center justify-between">
             <div>
-              <CardTitle className="text-lg">Recent Practice Scores</CardTitle>
-              <CardDescription>Verified fluency & speech patterns from recent sessions.</CardDescription>
+              <CardTitle className="text-lg">Recent Speech Observations</CardTitle>
+              <CardDescription>Acoustic timing, pattern indicators & review status.</CardDescription>
             </div>
             <Link
               to="/slp/sessions"
@@ -457,7 +480,7 @@ export function SLPDashboard() {
                   <Link
                     key={item.sessionId}
                     to={`/slp/sessions?sessionId=${item.sessionId}`}
-                    className="block p-4 hover:bg-slate-50/80 transition-colors space-y-2.5"
+                    className="block p-4 hover:bg-slate-50/80 transition-colors space-y-2"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="min-w-0">
@@ -476,23 +499,35 @@ export function SLPDashboard() {
                               {item.fluencyPercentage}%
                             </span>
                           </div>
+                        ) : item.isDirectAudio ? (
+                          <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-100">
+                            Direct Audio
+                          </span>
                         ) : (
                           <span className="text-xs text-slate-400">Score unavailable</span>
                         )}
                       </div>
                     </div>
 
-                    <div className="w-full bg-slate-100 rounded-full h-1.5 overflow-hidden">
-                      {item.fluencyPercentage !== null && (
+                    {item.fluencyPercentage !== null && (
+                      <div className="w-full bg-slate-100 rounded-full h-1.5 overflow-hidden">
                         <div
                           className="bg-indigo-600 h-1.5 rounded-full transition-all duration-300"
                           style={{ width: `${item.fluencyPercentage}%` }}
                         />
-                      )}
-                    </div>
+                      </div>
+                    )}
 
-                    <div className="flex items-center justify-between text-[11px] text-slate-500 pt-0.5">
-                      <span>Rate: <strong className="text-slate-700">{item.wpm ? `${item.wpm} WPM` : "—"}</strong></span>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 pt-0.5">
+                      {item.wpm ? (
+                        <span>Rate: <strong className="text-slate-700">{item.wpm} WPM</strong></span>
+                      ) : (
+                        <span>
+                          Active: <strong className="text-slate-700">{item.activeSpeechSec !== null ? `${item.activeSpeechSec.toFixed(1)}s` : "—"}</strong>
+                          {" • "}
+                          Pauses: <strong className="text-slate-700">{item.pauseCount}</strong>
+                        </span>
+                      )}
                       <span className="flex items-center gap-2">
                         <span>Rep: <strong className="text-slate-700">{item.repCount}</strong></span>
                         <span>•</span>
@@ -501,6 +536,17 @@ export function SLPDashboard() {
                         <span>Blocks: <strong className="text-slate-700">{item.blockCount}</strong></span>
                       </span>
                     </div>
+
+                    {item.suggestedExercise && (
+                      <div className="flex items-center justify-between gap-2 text-[11px] pt-1 border-t border-slate-100/80 text-slate-600">
+                        <span className="truncate">
+                          AI Suggestion: <strong className="text-slate-800">{item.suggestedExercise}</strong>
+                        </span>
+                        <span className="text-[10px] font-medium text-teal-700 shrink-0">
+                          {item.slpDecision && item.slpDecision !== 'pending' ? `SLP ${item.slpDecision}` : 'Pending SLP'}
+                        </span>
+                      </div>
+                    )}
                   </Link>
                 ))}
               </div>

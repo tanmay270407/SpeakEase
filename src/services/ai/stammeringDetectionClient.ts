@@ -55,16 +55,76 @@ export interface ExperimentalModelPredictionResult {
   windows: ExperimentalModelWindowPrediction[];
 }
 
+export interface PythonMLPauseMetrics {
+  pause_count: number;
+  total_pause_duration_sec: number;
+  mean_pause_duration_sec: number;
+  max_pause_duration_sec: number;
+  pause_frequency_per_min: number;
+}
+
+export interface PythonMLSpeechTiming {
+  active_speech_duration_sec: number;
+  silent_duration_sec: number;
+  speech_ratio_percent: number;
+  speech_segments_count: number;
+  mean_speech_segment_duration_sec: number;
+  longest_continuous_speech_sec: number;
+  speech_continuity_ratio: number;
+  speech_segment_duration_cv: number;
+  acoustic_syllable_nuclei_count: number;
+  estimated_syllable_rate_per_sec: number;
+}
+
+export interface PythonMLSpectralFeatures {
+  rms_energy_mean: number;
+  rms_energy_std: number;
+  rms_energy_peak: number;
+  zcr_mean: number;
+  zcr_std: number;
+  spectral_flux_mean: number;
+  snr_db: number;
+  voiced_ratio_percent: number;
+  energy_stability_percent: number;
+  clipped_frames: number;
+  spectral_centroid_hz_mean?: number | null;
+  spectral_bandwidth_hz_mean?: number | null;
+  spectral_rolloff_hz_mean?: number | null;
+}
+
+export interface PythonMLModelPredictionSummary {
+  supported: boolean;
+  status: string;
+  model_name?: string;
+  model_type?: string;
+  requires_transcript: boolean;
+  calibrated_confidence_available: boolean;
+  confidence_score: number | null;
+  processed_windows?: number;
+  predicted_labels: string[];
+  max_model_scores: Record<string, number>;
+  window_predictions: ExperimentalModelWindowPrediction[];
+  reason?: string;
+  note?: string;
+}
+
 export interface PythonMLAnalysisResponse {
   processing_status: "completed" | "insufficient_evidence" | "error";
+  pipeline_mode?: "direct_audio" | string;
+  transcript_required?: boolean;
+  audio_duration_sec?: number;
   model_version: string;
   neural_checkpoint_loaded: boolean;
   timestamps_supported: boolean;
   timestamp_granularity: "acoustic_frame_10ms" | "window_3s" | "none";
+  confidence_available?: boolean;
+  confidence_score?: number | null;
+  confidence_note?: string;
   insufficient_evidence_reason?: string | null;
   audio_quality_warnings: string[];
   stuttering_events: PythonMLDetectedEvent[];
   non_stuttering_events: PythonMLDetectedEvent[];
+  detected_acoustic_patterns?: PythonMLDetectedEvent[];
   counts: {
     sound_repetition: number;
     syllable_repetition: number;
@@ -74,6 +134,10 @@ export interface PythonMLAnalysisResponse {
     interjection: number;
     natural_pause: number;
   };
+  pause_metrics?: PythonMLPauseMetrics;
+  speech_timing?: PythonMLSpeechTiming;
+  speech_timing_observations?: string[];
+  spectral_features?: PythonMLSpectralFeatures;
   acoustic_metrics?: {
     total_duration_sec: number;
     active_speech_duration_sec: number;
@@ -84,30 +148,58 @@ export interface PythonMLAnalysisResponse {
     voiced_ratio_percent: number;
     clipped_frames?: number;
   };
+  model_prediction?: PythonMLModelPredictionSummary | null;
   experimental_model?: ExperimentalModelPredictionResult | null;
   error?: string;
 }
 
+function buildErrorResponse(errorMsg: string): PythonMLAnalysisResponse {
+  return {
+    processing_status: "error",
+    pipeline_mode: "direct_audio",
+    transcript_required: false,
+    model_version: "unavailable",
+    neural_checkpoint_loaded: false,
+    timestamps_supported: false,
+    timestamp_granularity: "none",
+    confidence_available: false,
+    confidence_score: null,
+    audio_quality_warnings: [],
+    stuttering_events: [],
+    non_stuttering_events: [],
+    detected_acoustic_patterns: [],
+    counts: {
+      sound_repetition: 0,
+      syllable_repetition: 0,
+      word_repetition: 0,
+      prolongation: 0,
+      possible_block: 0,
+      interjection: 0,
+      natural_pause: 0,
+    },
+    error: errorMsg,
+  };
+}
+
 /**
- * Invokes the SpeakEase Python Audio ML Stammering Detection Service (`ml_service/app.py`).
+ * Invokes the SpeakEase Python Audio ML Direct Analysis Service (`ml_service/app.py`).
+ * Operates strictly on raw audio bytes (NO Speech-to-Text or transcript dependency).
  *
- * 1. If `STAMMERING_ML_SERVICE_URL` is configured (e.g., `http://127.0.0.1:8001`), sends an
- *    authorized `POST /analyze-audio` HTTP request.
- * 2. Otherwise, invokes the local Python ML service (`python3 ml_service/app.py --cli-stdin`)
- *    directly over stdin/stdout so it works seamlessly inside single-container deployments.
+ * 1. If `STAMMERING_ML_SERVICE_URL` is configured (e.g., Railway FastAPI URL or `http://127.0.0.1:8001`),
+ *    sends an authorized `POST /analyze-audio` HTTP request with raw base64 audio.
+ * 2. Otherwise (or if remote service is unreachable), invokes the local Python ML runner
+ *    (`python3 ml_service/app.py --cli-stdin`).
  */
 export async function analyzeAudioWithPythonMLService(params: {
   audioBuffer: Buffer;
-  transcript?: string;
-  wordTimestamps?: Array<{ word: string; start: number; end: number }>;
-  targetPassageText?: string | null;
   authToken?: string;
 }): Promise<PythonMLAnalysisResponse> {
+  if (!params.audioBuffer || params.audioBuffer.length === 0) {
+    return buildErrorResponse("Empty audio buffer supplied to Python ML service.");
+  }
+
   const payload = {
     audio_base64: params.audioBuffer.toString("base64"),
-    transcript: params.transcript || "",
-    word_timestamps: params.wordTimestamps || [],
-    target_passage_text: params.targetPassageText || null,
   };
 
   const externalUrl = process.env.STAMMERING_ML_SERVICE_URL;
@@ -128,6 +220,13 @@ export async function analyzeAudioWithPythonMLService(params: {
       const data: any = await res.json().catch(() => null);
       if (data && data.processing_status) {
         return data as PythonMLAnalysisResponse;
+      }
+      if (!res.ok) {
+        const msg = data?.detail || data?.error || `HTTP ${res.status} from ML service`;
+        if (res.status >= 400 && res.status < 500) {
+          return buildErrorResponse(msg);
+        }
+        console.warn("[stammering_ml_client] HTTP ML service returned", res.status, msg, "— falling back to local Python ML runner.");
       }
     } catch (httpErr: any) {
       console.warn("[stammering_ml_client] HTTP ML service unreachable, falling back to local Python ML runner:", httpErr.message);
@@ -152,46 +251,8 @@ export async function analyzeAudioWithPythonMLService(params: {
     }
 
     const stderrMsg = proc.stderr ? proc.stderr.trim() : "Python ML process returned no output";
-    return {
-      processing_status: "error",
-      model_version: "unavailable",
-      neural_checkpoint_loaded: false,
-      timestamps_supported: false,
-      timestamp_granularity: "none",
-      audio_quality_warnings: [],
-      stuttering_events: [],
-      non_stuttering_events: [],
-      counts: {
-        sound_repetition: 0,
-        syllable_repetition: 0,
-        word_repetition: 0,
-        prolongation: 0,
-        possible_block: 0,
-        interjection: 0,
-        natural_pause: 0,
-      },
-      error: stderrMsg,
-    };
+    return buildErrorResponse(stderrMsg);
   } catch (err: any) {
-    return {
-      processing_status: "error",
-      model_version: "unavailable",
-      neural_checkpoint_loaded: false,
-      timestamps_supported: false,
-      timestamp_granularity: "none",
-      audio_quality_warnings: [],
-      stuttering_events: [],
-      non_stuttering_events: [],
-      counts: {
-        sound_repetition: 0,
-        syllable_repetition: 0,
-        word_repetition: 0,
-        prolongation: 0,
-        possible_block: 0,
-        interjection: 0,
-        natural_pause: 0,
-      },
-      error: err.message || "Failed to execute Python ML service",
-    };
+    return buildErrorResponse(err.message || "Failed to execute Python ML service");
   }
 }

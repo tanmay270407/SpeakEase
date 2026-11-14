@@ -435,21 +435,56 @@ function splitSentences(text: string): string[] {
 export function isSafeValidatedAiFeedback(text: string): boolean {
   if (!text || typeof text !== "string") return false;
   const trimmed = text.trim();
-  if (trimmed.length < 15 || trimmed.length > 650) return false;
+  if (trimmed.length < 15 || trimmed.length > 1000) return false;
   if (trimmed.startsWith("{") || trimmed.startsWith("[") || trimmed.includes("```")) {
     return false;
   }
+  const normalized = trimmed.replace(/\bnon-?diagnostic\b/gi, "").replace(/\bnot\s+a\s+(medical\s+)?diagnosis\b/gi, "");
   const forbiddenPatterns = [
-    /\bdiagnos(is|ed|tic)\b/i,
+    /\bdiagnos(is|ed|es|ing|tic)\b/i,
     /\bcure(d|s)?\b/i,
     /\bfully recovered\b/i,
     /\bguarantee(d)?\b/i,
-    /\bstuttering disorder\b/i,
+    /\b(stuttering|speech)\s+disorder\b/i,
+    /\b(mild|moderate|severe)\s+(stutter|stammer)(ing)?\b/i,
+    /\byou\s+(have|suffer\s+from)\s+(a\s+)?(stutter|stammer|disorder)\b/i,
     /\bpathological\b/i,
     /\btoo many pauses\b/i,
     /\bpenaliz(e|ed) for paus/i,
   ];
-  return !forbiddenPatterns.some((re) => re.test(trimmed));
+  if (forbiddenPatterns.some((re) => re.test(normalized))) {
+    return false;
+  }
+  if (
+    /\bconfirmed\s+stutter(ing|s)?\b/i.test(normalized) &&
+    !/\b(no|not|never|without)\s+confirmed\s+stutter(ing|s)?\b/i.test(normalized)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Stricter safety validator for generated AI outputs that also guards against
+ * fabricated progress/improvement claims when no supporting prior session history exists.
+ */
+export function isClinicallySafeText(
+  text: string,
+  options?: { allowHistoryClaim?: boolean }
+): boolean {
+  if (!isSafeValidatedAiFeedback(text)) return false;
+  if (!options?.allowHistoryClaim) {
+    const unsupportedProgressPatterns = [
+      /\byou('ve| have)\s+(significantly\s+)?improved\b/i,
+      /\bshows?\s+(clear\s+|significant\s+)?improvement\s+(over|since)\b/i,
+      /\bmore\s+fluent\s+than\s+(last\s+time|previous|before)\b/i,
+      /\bworse\s+than\s+(last\s+time|previous|before)\b/i,
+    ];
+    if (unsupportedProgressPatterns.some((re) => re.test(text))) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -458,13 +493,15 @@ export function isSafeValidatedAiFeedback(text: string): boolean {
  * 2. One area to focus on.
  * 3. One practical suggestion for the next practice.
  *
- * Shows a neutral fallback message if analysis data is insufficient or unavailable.
+ * Shows a neutral fallback message if analysis data is insufficient or AI feedback providers are unavailable.
+ * Never fabricates AI practice recommendations when providers fail.
  */
 export function buildPracticeFeedbackText(params: {
   hasAnalysisCompleted: boolean;
   isInsufficientEvidence: boolean;
   aiAnalysis?: any;
   durationSec: number;
+  activeSpeechDurationSec?: number | null;
   wpm: number | null;
   wordCount: number | null;
   repCount: number;
@@ -477,6 +514,7 @@ export function buildPracticeFeedbackText(params: {
     isInsufficientEvidence,
     aiAnalysis,
     durationSec,
+    activeSpeechDurationSec,
     wpm,
     wordCount,
     repCount,
@@ -490,18 +528,25 @@ export function buildPracticeFeedbackText(params: {
     !Number.isNaN(modelConfidence) &&
     modelConfidence < MIN_OVERALL_ANALYSIS_CONFIDENCE;
 
+  const isDirectAudioSession =
+    aiAnalysis?.pipelineMode === "direct_audio" ||
+    aiAnalysis?.acousticAnalysis?.pipelineMode === "direct_audio" ||
+    (typeof activeSpeechDurationSec === "number" && activeSpeechDurationSec >= 1.5);
+
+  const hasEnoughSpeechEvidence =
+    (typeof wordCount === "number" && wordCount >= 3) || isDirectAudioSession;
+
   if (
     !hasAnalysisCompleted ||
     isInsufficientEvidence ||
     isLowConfidence ||
     durationSec < 3 ||
-    !wordCount ||
-    wordCount < 3
+    !hasEnoughSpeechEvidence
   ) {
     return "There was not enough clear speech audio in this recording to generate detailed practice feedback. When you are ready for your next session, try reading the passage aloud at a comfortable volume in a quiet space.";
   }
 
-  // 1. Check structured feedback fields if present on aiAnalysis
+  // 1. Check structured feedback fields if present on aiAnalysis (from Gemini)
   const posField =
     typeof aiAnalysis?.positiveObservation === "string"
       ? aiAnalysis.positiveObservation.trim()
@@ -520,7 +565,7 @@ export function buildPracticeFeedbackText(params: {
     }
   }
 
-  // 2. Check patientFeedback + recommendationReason
+  // 2. Check patientFeedback + recommendationReason (from Gemini or partial Groq)
   const rawPositive =
     typeof aiAnalysis?.patientFeedback === "string"
       ? aiAnalysis.patientFeedback.trim()
@@ -552,16 +597,35 @@ export function buildPracticeFeedbackText(params: {
     return first;
   }
 
-  // 3. Deterministic structured fallback grounded strictly in actual session metrics:
-  //    (1) Positive observation + (2) Area to focus on + (3) Practical next-step suggestion
+  if (positiveSentences.length === 1) {
+    return positiveSentences[0];
+  }
+
+  // 3. When AI feedback providers were unavailable in the direct-audio pipeline,
+  // NEVER fabricate AI coaching or exercise recommendations — return factual status only.
   const safeReps = Math.max(0, Number(repCount) || 0);
   const safeProls = Math.max(0, Number(prolCount) || 0);
   const safeBlocks = Math.max(0, Number(blockCount) || 0);
+  const activeSecDisplay =
+    typeof activeSpeechDurationSec === "number" && activeSpeechDurationSec > 0
+      ? `${activeSpeechDurationSec.toFixed(1)}s active speech`
+      : `${durationSec}s recording`;
 
+  if (
+    aiAnalysis?.feedbackStatus === "unavailable" ||
+    aiAnalysis?.aiFeedbackAvailable === false ||
+    isDirectAudioSession
+  ) {
+    return `AI personalized feedback is currently unavailable. Your measured direct-audio observations (${activeSecDisplay}, ${safeReps} repetition indicator(s), ${safeProls} prolongation indicator(s), ${safeBlocks} possible block(s)) have been preserved for your session history and SLP review.`;
+  }
+
+  // 4. Legacy non-direct-audio fallback (strictly for historical sessions missing AI fields):
   const positiveObservation =
-    wpm && wpm >= 90 && wpm <= 160
-      ? `You maintained a steady speaking rate of ${wpm} WPM across ${wordCount} words.`
-      : `You completed ${wordCount} spoken words over ${durationSec} seconds of active practice.`;
+    wordCount && wordCount >= 3
+      ? wpm && wpm >= 90 && wpm <= 160
+        ? `You maintained a steady speaking rate of ${wpm} WPM across ${wordCount} words.`
+        : `You completed ${wordCount} spoken words over ${durationSec} seconds of active practice.`
+      : `Acoustic analysis processed ${activeSecDisplay} in this ${durationSec}-second recording.`;
 
   if (safeBlocks > 0) {
     const focusArea = `Our analysis noted ${safeBlocks} possible ${safeBlocks === 1 ? "block" : "blocks"} where phrase initiation felt interrupted.`;
@@ -571,9 +635,9 @@ export function buildPracticeFeedbackText(params: {
   }
 
   if (safeReps > 0) {
-    const focusArea = `A good area to focus on next is smoothing out word and syllable transitions (${safeReps} ${safeReps === 1 ? "repetition" : "repetitions"} observed).`;
+    const focusArea = `A good area to focus on next is smoothing out sound and syllable transitions (${safeReps} ${safeReps === 1 ? "repetition" : "repetitions"} observed).`;
     const suggestion =
-      "For your next session, try slowing down slightly on the first word of each phrase using a gentle vocal onset.";
+      "For your next session, try slowing down slightly at phrase starts using a gentle vocal onset.";
     return `${positiveObservation} ${focusArea} ${suggestion}`;
   }
 
@@ -587,7 +651,7 @@ export function buildPracticeFeedbackText(params: {
   const focusArea =
     wpm && (wpm < 90 || wpm > 165)
       ? "Your next focus area is keeping an even, comfortable cadence across longer sentences."
-      : "Your speech showed smooth flow with no repetitions, prolongations, or blocks detected.";
+      : "Your speech showed smooth acoustic flow with no repetitions, prolongations, or blocks detected.";
   const suggestion =
     "In your next session, continue taking a calm breath before each phrase to support steady, relaxed pacing.";
 

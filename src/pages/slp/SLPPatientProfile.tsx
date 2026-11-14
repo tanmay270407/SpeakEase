@@ -7,9 +7,9 @@ import { Button } from "../../components/ui/Button";
 import { Avatar } from "../../components/Avatar";
 import { supabase } from "../../lib/supabase";
 import { useAuth } from "../../contexts/AuthContext";
-import { User, Clock, CheckCircle, FileText, BrainCircuit, MessageSquare, AlertCircle, Activity, Target, BookOpen, Check, X, Video } from "lucide-react";
+import { User, Clock, FileText, AlertCircle, Activity, Target, Video } from "lucide-react";
 import { formatDuration } from "../../lib/utils";
-import { getExerciseDetailsById, EXERCISE_DETAILS_CATALOG } from "../../data/exerciseDetailsData";
+import { EXERCISE_DETAILS_CATALOG } from "../../data/exerciseDetailsData";
 import { SLPBookSessionModal } from "../../components/slp/SLPBookSessionModal";
 import { SLPSessionReviewDetail } from "../../components/slp/SLPSessionReviewDetail";
 
@@ -20,10 +20,6 @@ export function SLPPatientProfile() {
   
   const [patient, setPatient] = useState<any>(null);
   const [sessions, setSessions] = useState<any[]>([]);
-  const [metrics, setMetrics] = useState<Record<string, any>>({});
-  const [observations, setObservations] = useState<Record<string, any>>({});
-  const [clinicianNotes, setClinicianNotes] = useState<Record<string, any>>({});
-  
   const [slpId, setSlpId] = useState<string | null>(null);
 
   // Exercise Assignments State
@@ -31,12 +27,6 @@ export function SLPPatientProfile() {
   const [exerciseAssignments, setExerciseAssignments] = useState<Record<string, boolean>>({});
   const [updatingExerciseId, setUpdatingExerciseId] = useState<string | null>(null);
   const [exerciseAlert, setExerciseAlert] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
-
-  // New Note State
-  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
-  const [newNote, setNewNote] = useState("");
-  const [savingNote, setSavingNote] = useState(false);
-  const [reviewAlert, setReviewAlert] = useState<{ type: 'success' | 'warning' | 'error'; message: string } | null>(null);
 
   // Book Live Session Modal State
   const [isBookModalOpen, setIsBookModalOpen] = useState(false);
@@ -116,28 +106,6 @@ export function SLPPatientProfile() {
         const sData = sessionData || [];
         setSessions(sData);
 
-        if (sData.length > 0) {
-          const sessionIds = sData.map((s: any) => s.id);
-
-          // Get Metrics
-          const { data: mData } = await (supabase.from('speech_metrics') as any).select('*').in('session_id', sessionIds);
-          const metricsMap: any = {};
-          mData?.forEach((m: any) => metricsMap[m.session_id] = m);
-          setMetrics(metricsMap);
-
-          // Get AI Observations
-          const { data: oData } = await (supabase.from('ai_observations') as any).select('*').in('session_id', sessionIds);
-          const obsMap: any = {};
-          oData?.forEach((o: any) => obsMap[o.session_id] = o);
-          setObservations(obsMap);
-
-          // Get Clinician Notes
-          const { data: nData } = await (supabase.from('clinician_notes') as any).select('*').in('session_id', sessionIds);
-          const notesMap: any = {};
-          nData?.forEach((n: any) => notesMap[n.session_id] = n);
-          setClinicianNotes(notesMap);
-        }
-
       } catch (err) {
         console.error(err);
       } finally {
@@ -188,107 +156,6 @@ export function SLPPatientProfile() {
       });
     } finally {
       setUpdatingExerciseId(null);
-    }
-  };
-
-  const handleSaveNote = async (sessionId: string) => {
-    if (!newNote.trim() || !slpId || !id) return;
-    setReviewAlert(null);
-    try {
-      setSavingNote(true);
-
-      // 1. Save the clinician review in the existing clinician_notes table
-      const { data: noteData, error: noteError } = await (supabase.from('clinician_notes') as any)
-        .insert({
-          session_id: sessionId,
-          clinician_id: slpId,
-          note: newNote.trim()
-        }).select().single();
-
-      if (noteError) throw noteError;
-
-      // 2. Update the session review status
-      const { error: sessionUpdateError } = await (supabase.from('sessions') as any)
-        .update({ review_status: 'REVIEWED' })
-        .eq('id', sessionId);
-
-      if (sessionUpdateError) {
-        console.error("Failed to update session review_status:", sessionUpdateError);
-      }
-
-      // 3. Create a patient notification associated with patient and session
-      let notificationDelivered = false;
-      try {
-        const { error: notifError } = await (supabase.from('notifications') as any)
-          .insert({
-            user_id: id, // Patient authenticated user ID
-            session_id: sessionId,
-            type: 'SLP_REVIEW',
-            title: 'Your SLP reviewed your practice session.',
-            message: 'Your speech language pathologist has reviewed your session and added clinical feedback.',
-            is_read: false
-          });
-
-        if (notifError) {
-          console.error("Notification creation failed:", notifError);
-        } else {
-          notificationDelivered = true;
-        }
-      } catch (nErr) {
-        console.error("Exception creating notification:", nErr);
-      }
-
-      // 4. Trigger Corsair Review Sync & Event
-      let corsairSynced = false;
-      try {
-        const { data: { session } } = await supabase.auth.getSession();
-        if (session) {
-          const syncRes = await fetch(`/api/corsair/sync/clinician_review`, {
-            method: 'POST',
-            headers: { 
-              'Authorization': `Bearer ${session.access_token}`,
-              'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({
-              sessionId,
-              slpId,
-              note: newNote.trim(),
-              status: 'REVIEWED'
-            })
-          });
-          if (syncRes.ok) corsairSynced = true;
-        }
-      } catch (e) {
-        console.warn("Corsair sync attempt failed:", e);
-      }
-
-      // 5. Update local state
-      setClinicianNotes(prev => ({ ...prev, [sessionId]: noteData }));
-      setSessions(prev => prev.map(s => s.id === sessionId ? { ...s, review_status: 'REVIEWED' } : s));
-      
-      setNewNote("");
-      setActiveSessionId(null);
-
-      // Error handling / feedback state
-      if (notificationDelivered) {
-        setReviewAlert({
-          type: 'success',
-          message: 'Clinician review submitted successfully. Patient notification delivered.'
-        });
-      } else {
-        setReviewAlert({
-          type: 'warning',
-          message: 'Clinician review saved, but patient notification delivery could not be completed.'
-        });
-      }
-    } catch (err: any) {
-      console.error("Review submission error:", err);
-      setReviewAlert({
-        type: 'error',
-        message: err.message || 'Failed to save clinician review. Please try again.'
-      });
-    } finally {
-      setSavingNote(false);
     }
   };
 
@@ -418,33 +285,6 @@ export function SLPPatientProfile() {
         </Card>
       </div>
 
-      {reviewAlert && (
-        <div
-          className={`p-4 rounded-md border text-sm flex items-center justify-between ${
-            reviewAlert.type === 'success'
-              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-              : reviewAlert.type === 'warning'
-              ? 'bg-amber-50 border-amber-200 text-amber-800'
-              : 'bg-red-50 border-red-200 text-red-800'
-          }`}
-        >
-          <div className="flex items-center gap-2">
-            {reviewAlert.type === 'success' ? (
-              <CheckCircle className="w-4 h-4 text-emerald-600" />
-            ) : (
-              <AlertCircle className="w-4 h-4 text-amber-600" />
-            )}
-            <span>{reviewAlert.message}</span>
-          </div>
-          <button
-            onClick={() => setReviewAlert(null)}
-            className="text-xs font-medium underline opacity-80 hover:opacity-100"
-          >
-            Dismiss
-          </button>
-        </div>
-      )}
-
       <div className="space-y-6">
         <h2 className="text-lg font-semibold text-slate-900">Session History</h2>
         
@@ -460,9 +300,13 @@ export function SLPPatientProfile() {
                   profiles: patient,
                 }}
                 slpId={slpId}
-                onStatusChanged={(sessionId, newStatus) => {
+                onStatusChanged={(sessionId, newStatus, _updatedNote, updatedFields) => {
                   setSessions((prev) =>
-                    prev.map((s) => (s.id === sessionId ? { ...s, review_status: newStatus } : s))
+                    prev.map((s) =>
+                      s.id === sessionId
+                        ? { ...s, review_status: newStatus, ...(updatedFields || {}) }
+                        : s
+                    )
                   );
                 }}
               />

@@ -1,6 +1,14 @@
-import { GoogleGenAI } from "@google/genai";
+import { GoogleGenAI, Type, ThinkingLevel } from "@google/genai";
 import dotenv from "dotenv";
-import { isSafeValidatedAiFeedback } from "../../lib/practiceFluency";
+import { isSafeValidatedAiFeedback, isClinicallySafeText } from "../../lib/practiceFluency";
+import type {
+  AcousticPauseMetrics,
+  AcousticSpeechTiming,
+  AcousticSpectralFeatures,
+  DetailedSpeechEvent,
+} from "./acousticAudioAnalyzer";
+import type { PythonMLModelPredictionSummary } from "./stammeringDetectionClient";
+import type { DirectAudioGroqResult } from "./groqService";
 dotenv.config({ override: true });
 
 export interface SpeechPatternEvent {
@@ -857,3 +865,450 @@ function getDeterministicFallbackAnalysis(
     ],
   };
 }
+
+export interface DirectAudioPriorSessionSummary {
+  hasHistory: boolean;
+  priorSessionCount: number;
+  summary: string;
+  sessions?: Array<{
+    date: string;
+    durationSec: number;
+    repetitions: number;
+    prolongations: number;
+    possibleBlocks: number;
+    naturalPauses: number;
+  }>;
+}
+
+export interface DirectAudioGeminiInput {
+  audioDurationSec: number;
+  processingStatus: "completed" | "insufficient_evidence" | "error";
+  audioQualityWarnings: string[];
+  pauseMetrics: AcousticPauseMetrics;
+  speechTiming: AcousticSpeechTiming;
+  speechTimingObservations: string[];
+  spectralFeatures: AcousticSpectralFeatures;
+  detectedAcousticPatterns: DetailedSpeechEvent[];
+  counts: {
+    repetitions: number;
+    soundRepetitions: number;
+    syllableRepetitions: number;
+    prolongations: number;
+    possibleBlocks: number;
+    naturalPauses: number;
+  };
+  modelPrediction?: PythonMLModelPredictionSummary | null;
+  groqResult?: DirectAudioGroqResult | null;
+  priorSessionsContext?: DirectAudioPriorSessionSummary | null;
+  exerciseTitle?: string | null;
+  clientOverride?: {
+    models: {
+      generateContent: (params: any) => Promise<{ text?: string }>;
+    };
+  };
+}
+
+export interface DirectAudioGeminiObservation {
+  type: "measured_timing" | "measured_pauses" | "measured_spectral" | "possible_pattern" | "ml_indicator" | "quality";
+  certainty: "measured" | "possible_interpretation";
+  description: string;
+}
+
+export interface DirectAudioGeminiResult {
+  ok: boolean;
+  provider: "gemini" | "none";
+  modelUsed: string | null;
+  positiveObservation: string | null;
+  focusArea: string | null;
+  nextPracticeSuggestion: string | null;
+  patientFeedback: string | null;
+  patientFriendlyExplanation: string | null;
+  slpSummary: string | null;
+  practiceFocus: string | null;
+  recommendedExercise: string | null;
+  recommendedDuration: number | null;
+  recommendationReason: string | null;
+  observations: DirectAudioGeminiObservation[];
+  requiresSlpReview: boolean;
+  errorReason?: string;
+}
+
+const DIRECT_AUDIO_GEMINI_MODEL = "gemini-4-hydrogen";
+
+/**
+ * Deeper Direct-Audio Interpretation & Personalized Practice Feedback using Google Gemini (`gemini-4-hydrogen`).
+ * Operates strictly on structured acoustic/ML measurements (and optional Groq structured synthesis) —
+ * ZERO Speech-to-Text transcription and ZERO raw audio audio-to-text conversion.
+ *
+ * Returns `{ ok: false, provider: "none" }` when GEMINI_API_KEY is missing or generation fails —
+ * never fabricates personalized recommendations when the provider is unavailable.
+ */
+export async function generateDirectAudioFeedbackWithGemini(
+  input: DirectAudioGeminiInput
+): Promise<DirectAudioGeminiResult> {
+  const client = input.clientOverride || getGeminiClient();
+  if (!client) {
+    console.warn("[gemini_direct_audio_notice] GEMINI_API_KEY is not configured; skipping Gemini feedback generation.");
+    return {
+      ok: false,
+      provider: "none",
+      modelUsed: null,
+      positiveObservation: null,
+      focusArea: null,
+      nextPracticeSuggestion: null,
+      patientFeedback: null,
+      patientFriendlyExplanation: null,
+      slpSummary: null,
+      practiceFocus: null,
+      recommendedExercise: null,
+      recommendedDuration: null,
+      recommendationReason: null,
+      observations: [],
+      requiresSlpReview: input.counts.possibleBlocks > 0 || input.processingStatus === "insufficient_evidence",
+      errorReason: "GEMINI_API_KEY is not configured.",
+    };
+  }
+
+  const hasHistory = Boolean(
+    input.priorSessionsContext?.hasHistory && input.priorSessionsContext.priorSessionCount > 0
+  );
+
+  const systemInstruction = `You are a supportive clinical-assist speech interpretation assistant for SpeakEase.
+Interpret structured direct-audio acoustic measurements and optional Groq structuring to help patients practice and help Speech-Language Pathologists (SLPs) review sessions.
+
+MANDATORY CLINICAL SAFETY & EVIDENCE BOUNDARIES:
+1. SpeakEase is a speech-support platform, NOT an autonomous clinical diagnosis system.
+2. NEVER diagnose a speech or stuttering disorder, classify severity, or claim a condition is cured/recovered.
+3. NEVER claim improvement or regression unless supported by explicit prior-session data in previousSessionComparison (hasHistory: true). When hasHistory is false, treat this strictly as an individual practice session.
+4. NEVER present heuristic acoustic pattern indicators (sound_repetition, syllable_repetition, prolongation, possible_block) or uncalibrated ML scores as confirmed stuttering events. Frame them explicitly as possible acoustic indicators requiring SLP review.
+5. ALWAYS clearly distinguish MEASURED OBSERVATIONS (audio duration, active speech duration, speech segments, pause counts/durations, spectral SNR/energy stability) from POSSIBLE INTERPRETATIONS (suggested focus areas, possible acoustic pattern indicators, recommended exercises).
+6. Natural pauses are healthy breathing/phrasing moments — NEVER penalize natural pauses.
+7. Flag uncertain findings (especially possible_block, low SNR, insufficient active speech, or uncalibrated ML window scores) for SLP review. Clinical decisions remain with the SLP.
+8. NEVER invent transcript text, spoken words, or WPM (this pipeline operates on direct raw audio without Speech-to-Text).
+9. Recommended exercise MUST be chosen strictly from the approved exercise list in the prompt.`;
+
+  const structuredInput = {
+    sessionContext: {
+      exerciseCompleted: input.exerciseTitle || "General Speech Practice",
+      audioDurationSec: input.audioDurationSec,
+      processingStatus: input.processingStatus,
+      audioQualityWarnings: input.audioQualityWarnings,
+    },
+    measuredAcousticResults: {
+      speechTiming: input.speechTiming,
+      pauseMetrics: input.pauseMetrics,
+      speechTimingObservations: input.speechTimingObservations,
+      spectralFeatures: input.spectralFeatures,
+      counts: input.counts,
+      detectedAcousticPatterns: input.detectedAcousticPatterns.slice(0, 15).map((ev) => ({
+        type: ev.type,
+        category: ev.category,
+        startTimeSec: ev.startTime,
+        endTimeSec: ev.endTime,
+        durationSec: ev.duration,
+        detectionMethod: ev.detectionMethod,
+        confidence: ev.confidence,
+        reviewStatus: ev.reviewStatus,
+        evidence: ev.evidence,
+      })),
+      modelPrediction: input.modelPrediction
+        ? {
+            supported: input.modelPrediction.supported,
+            status: input.modelPrediction.status,
+            modelName: input.modelPrediction.model_name || null,
+            processedWindows: input.modelPrediction.processed_windows ?? 0,
+            predictedLabels: input.modelPrediction.predicted_labels || [],
+            maxModelScores: input.modelPrediction.max_model_scores || {},
+            calibratedConfidenceAvailable: input.modelPrediction.calibrated_confidence_available,
+            note: input.modelPrediction.note || input.modelPrediction.reason || null,
+          }
+        : null,
+    },
+    groqStructuredSynthesis:
+      input.groqResult && input.groqResult.ok
+        ? {
+            model: input.groqResult.model,
+            patternSummary: input.groqResult.patternSummary,
+            structuredObservations: input.groqResult.structuredObservations,
+            potentialPracticeFocusAreas: input.groqResult.potentialPracticeFocusAreas,
+            slpReviewNotes: input.groqResult.slpReviewNotes,
+          }
+        : null,
+    previousSessionComparison: hasHistory
+      ? input.priorSessionsContext
+      : {
+          hasHistory: false,
+          priorSessionCount: 0,
+          summary: "No comparable prior session history provided.",
+        },
+    approvedExercises: [
+      {
+        name: "Easy Onset & Gentle Voicing",
+        whenHelpful: "Useful when possible initiation blocks or sound/syllable repetition indicators are observed.",
+      },
+      {
+        name: "Prolonged Vowel Phonation",
+        whenHelpful: "Useful when sustained voicing/prolongation indicators or breath-support variability are observed.",
+      },
+      {
+        name: "Diadochokinetic (DDK) Rate Test",
+        whenHelpful: "Useful for steady rhythmic pacing and oral-motor coordination practice.",
+      },
+    ],
+  };
+
+  const prompt = `Review the structured direct-audio speech data below and provide personalized, clinically safe feedback and practice suggestions.
+${JSON.stringify(structuredInput, null, 2)}
+
+Requirements:
+- Distinguish measured observations (active speech duration, pauses, spectral clarity) from possible interpretations (acoustic indicators, practice suggestions).
+- Return recommendedExercise as one exact string from: "Easy Onset & Gentle Voicing", "Prolonged Vowel Phonation", "Diadochokinetic (DDK) Rate Test".
+- Return recommendedDurationMinutes as 2, 3, or 5.
+- Keep patient-facing sentences warm, clear, concise, and non-diagnostic.`;
+
+  const responseSchema = {
+    type: Type.OBJECT,
+    properties: {
+      positiveObservation: {
+        type: Type.STRING,
+        description: "One encouraging, factual sentence about what the user accomplished in this recording.",
+      },
+      focusArea: {
+        type: Type.STRING,
+        description: "One supportive sentence identifying an area that may benefit from further practice without diagnosing.",
+      },
+      nextPracticeSuggestion: {
+        type: Type.STRING,
+        description: "One practical suggestion for the user's next practice session.",
+      },
+      practiceFocus: {
+        type: Type.STRING,
+        description: "Short practice focus label such as 'Gentle Vocal Onset', 'Continuous Breath Support', or 'Steady Phrasing'.",
+      },
+      recommendedExercise: {
+        type: Type.STRING,
+        description: "Must be one of: 'Easy Onset & Gentle Voicing', 'Prolonged Vowel Phonation', 'Diadochokinetic (DDK) Rate Test'.",
+      },
+      recommendedDurationMinutes: {
+        type: Type.INTEGER,
+        description: "Suggested practice duration in minutes: 2, 3, or 5.",
+      },
+      recommendationReason: {
+        type: Type.STRING,
+        description: "One short sentence explaining why this exercise may support the observed speech patterns.",
+      },
+      patientFriendlyExplanation: {
+        type: Type.STRING,
+        description: "Plain-language explanation separating measured audio observations from possible interpretations.",
+      },
+      slpSummary: {
+        type: Type.STRING,
+        description: "Objective SLP summary separating measured observations from possible interpretations and flagging uncertain indicators for clinical decision.",
+      },
+      requiresSlpReview: {
+        type: Type.BOOLEAN,
+        description: "True if possible blocks, pattern indicators, insufficient evidence, or uncalibrated ML indicators should be reviewed by an SLP.",
+      },
+      observations: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            type: {
+              type: Type.STRING,
+              description: "One of: measured_timing, measured_pauses, measured_spectral, possible_pattern, ml_indicator, quality",
+            },
+            certainty: {
+              type: Type.STRING,
+              description: "Must be either 'measured' or 'possible_interpretation'.",
+            },
+            description: {
+              type: Type.STRING,
+              description: "Concise observation text.",
+            },
+          },
+          required: ["type", "certainty", "description"],
+        },
+      },
+    },
+    required: [
+      "positiveObservation",
+      "focusArea",
+      "nextPracticeSuggestion",
+      "practiceFocus",
+      "recommendedExercise",
+      "recommendedDurationMinutes",
+      "recommendationReason",
+      "patientFriendlyExplanation",
+      "slpSummary",
+      "requiresSlpReview",
+      "observations",
+    ],
+  };
+
+  let lastErrorReason = "Gemini API request failed.";
+  const maxAttempts = 2;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const response = await client.models.generateContent({
+        model: DIRECT_AUDIO_GEMINI_MODEL,
+        contents: prompt,
+        config: {
+          systemInstruction,
+          responseMimeType: "application/json",
+          responseSchema,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          abortSignal: AbortSignal.timeout(10000),
+        },
+      });
+
+      const rawText = (response?.text || "").trim();
+      if (!rawText) {
+        lastErrorReason = "Gemini returned empty text response.";
+        continue;
+      }
+
+      const jsonMatch = rawText.match(/\{[\s\S]*\}/);
+      const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : rawText);
+
+      const positiveObservation =
+        typeof parsed.positiveObservation === "string" ? parsed.positiveObservation.trim() : "";
+      const focusArea = typeof parsed.focusArea === "string" ? parsed.focusArea.trim() : "";
+      const nextPracticeSuggestion =
+        typeof parsed.nextPracticeSuggestion === "string" ? parsed.nextPracticeSuggestion.trim() : "";
+      const patientFriendlyExplanation =
+        typeof parsed.patientFriendlyExplanation === "string"
+          ? parsed.patientFriendlyExplanation.trim()
+          : "";
+      const slpSummary = typeof parsed.slpSummary === "string" ? parsed.slpSummary.trim() : "";
+      const recommendationReason =
+        typeof parsed.recommendationReason === "string" ? parsed.recommendationReason.trim() : "";
+      const practiceFocus =
+        typeof parsed.practiceFocus === "string" ? parsed.practiceFocus.trim() : "";
+
+      const combinedFeedback = `${positiveObservation} ${focusArea} ${nextPracticeSuggestion}`
+        .replace(/\s+/g, " ")
+        .trim();
+
+      if (
+        !isClinicallySafeText(positiveObservation, { allowHistoryClaim: hasHistory }) ||
+        !isClinicallySafeText(focusArea, { allowHistoryClaim: hasHistory }) ||
+        !isClinicallySafeText(nextPracticeSuggestion, { allowHistoryClaim: hasHistory }) ||
+        !isClinicallySafeText(combinedFeedback, { allowHistoryClaim: hasHistory }) ||
+        !isClinicallySafeText(slpSummary, { allowHistoryClaim: hasHistory })
+      ) {
+        lastErrorReason = "Gemini output failed clinical safety validation.";
+        console.warn(`[gemini_direct_audio_notice] ${lastErrorReason}`);
+        break;
+      }
+
+      const safeExplanation =
+        patientFriendlyExplanation &&
+        isClinicallySafeText(patientFriendlyExplanation, { allowHistoryClaim: hasHistory })
+          ? patientFriendlyExplanation
+          : combinedFeedback;
+
+      const safeReason =
+        recommendationReason &&
+        isClinicallySafeText(recommendationReason, { allowHistoryClaim: hasHistory })
+          ? recommendationReason
+          : nextPracticeSuggestion;
+
+      const rawDuration = Number(parsed.recommendedDurationMinutes);
+      const recommendedDuration =
+        rawDuration === 2 || rawDuration === 3 || rawDuration === 5 ? rawDuration : 3;
+
+      const allowedObsTypes = new Set([
+        "measured_timing",
+        "measured_pauses",
+        "measured_spectral",
+        "possible_pattern",
+        "ml_indicator",
+        "quality",
+      ]);
+
+      const observations: DirectAudioGeminiObservation[] = Array.isArray(parsed.observations)
+        ? parsed.observations
+            .filter(
+              (o: any) =>
+                o &&
+                typeof o.description === "string" &&
+                o.description.trim().length > 0 &&
+                isClinicallySafeText(o.description.trim(), { allowHistoryClaim: hasHistory })
+            )
+            .slice(0, 10)
+            .map((o: any) => ({
+              type: allowedObsTypes.has(o.type) ? o.type : "measured_timing",
+              certainty:
+                o.certainty === "possible_interpretation" ? "possible_interpretation" : "measured",
+              description: o.description.trim(),
+            }))
+        : [];
+
+      const requiresSlpReview = Boolean(
+        parsed.requiresSlpReview ||
+          input.counts.possibleBlocks > 0 ||
+          input.processingStatus === "insufficient_evidence" ||
+          input.modelPrediction?.supported
+      );
+
+      console.log(
+        `[gemini_direct_audio_completed] Direct-audio feedback generated via ${DIRECT_AUDIO_GEMINI_MODEL}.`
+      );
+      return {
+        ok: true,
+        provider: "gemini",
+        modelUsed: DIRECT_AUDIO_GEMINI_MODEL,
+        positiveObservation,
+        focusArea,
+        nextPracticeSuggestion,
+        patientFeedback: combinedFeedback,
+        patientFriendlyExplanation: safeExplanation,
+        slpSummary,
+        practiceFocus: practiceFocus || "Steady Speech Flow",
+        recommendedExercise: sanitizeExerciseName(parsed.recommendedExercise),
+        recommendedDuration,
+        recommendationReason: safeReason,
+        observations,
+        requiresSlpReview,
+      };
+    } catch (err: any) {
+      const status = err?.status || err?.code;
+      lastErrorReason =
+        err?.name === "TimeoutError"
+          ? "Gemini API request timed out"
+          : `Gemini error${status ? ` (${status})` : ""}`;
+      console.warn(
+        `[gemini_direct_audio_notice] Attempt ${attempt} failed: ${lastErrorReason}`
+      );
+      if (status === 400 || status === 401 || status === 403 || status === 404) {
+        break;
+      }
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 350 * attempt));
+      }
+    }
+  }
+
+  return {
+    ok: false,
+    provider: "none",
+    modelUsed: null,
+    positiveObservation: null,
+    focusArea: null,
+    nextPracticeSuggestion: null,
+    patientFeedback: null,
+    patientFriendlyExplanation: null,
+    slpSummary: null,
+    practiceFocus: null,
+    recommendedExercise: null,
+    recommendedDuration: null,
+    recommendationReason: null,
+    observations: [],
+    requiresSlpReview:
+      input.counts.possibleBlocks > 0 || input.processingStatus === "insufficient_evidence",
+    errorReason: lastErrorReason,
+  };
+}
+

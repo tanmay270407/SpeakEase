@@ -26,10 +26,13 @@ import { getExerciseDetailsById } from "../../data/exerciseDetailsData";
 import { Stethoscope, UserPlus, HeartHandshake } from "lucide-react";
 import { PatientLiveSessionsCard } from "../../components/patient/PatientLiveSessionsCard";
 
+import { extractSlpReviewDecision } from "../../services/ai/clinicalAssistantContext";
+
 interface ReviewDetails {
   session: Session | null;
   metrics: any | null;
   observation: string | null;
+  aiAnalysis: any | null;
   clinicianNote: any | null;
   slpProfile: any | null;
 }
@@ -177,6 +180,7 @@ export function UserDashboard() {
           session: null,
           metrics: null,
           observation: null,
+          aiAnalysis: null,
           clinicianNote: null,
           slpProfile: null
         });
@@ -203,6 +207,7 @@ export function UserDashboard() {
         session: sessionRes.data || null,
         metrics: metricsRes.data ? (metricsRes.data.metrics || metricsRes.data) : null,
         observation: obsRes.data ? (obsRes.data.observation_text || obsRes.data.observation) : null,
+        aiAnalysis: obsRes.data?.ai_analysis || sessionRes.data?.ai_analysis || null,
         clinicianNote: noteRes.data || null,
         slpProfile: slpProf
       });
@@ -715,16 +720,27 @@ export function UserDashboard() {
                   <div>
                     <h4 className="text-xs font-semibold text-slate-500 uppercase tracking-wider mb-2 flex items-center gap-1.5">
                       <Activity className="w-3.5 h-3.5 text-slate-500" />
-                      Speech Metrics
+                      Measured Speech & Acoustic Indicators
                     </h4>
                     {reviewDetails?.metrics ? (
                       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                        <div className="p-3 bg-white border border-slate-200 rounded-md">
-                          <span className="text-xs text-slate-500 block">Speech Rate</span>
-                          <span className="text-lg font-semibold text-slate-900">
-                            {reviewDetails.metrics.speech_rate ?? '--'} <span className="text-xs font-normal text-slate-500">wpm</span>
-                          </span>
-                        </div>
+                        {reviewDetails.metrics.speech_rate ? (
+                          <div className="p-3 bg-white border border-slate-200 rounded-md">
+                            <span className="text-xs text-slate-500 block">Speech Rate</span>
+                            <span className="text-lg font-semibold text-slate-900">
+                              {reviewDetails.metrics.speech_rate} <span className="text-xs font-normal text-slate-500">wpm</span>
+                            </span>
+                          </div>
+                        ) : (
+                          <div className="p-3 bg-white border border-slate-200 rounded-md">
+                            <span className="text-xs text-slate-500 block">Active Speech</span>
+                            <span className="text-lg font-semibold text-slate-900">
+                              {typeof reviewDetails?.aiAnalysis?.speechTiming?.activeSpeechDurationSec === "number"
+                                ? `${reviewDetails.aiAnalysis.speechTiming.activeSpeechDurationSec.toFixed(1)}s`
+                                : "--"}
+                            </span>
+                          </div>
+                        )}
                         <div className="p-3 bg-white border border-slate-200 rounded-md">
                           <span className="text-xs text-slate-500 block">Possible Repetitions</span>
                           <span className="text-lg font-semibold text-slate-900">
@@ -732,15 +748,18 @@ export function UserDashboard() {
                           </span>
                         </div>
                         <div className="p-3 bg-white border border-slate-200 rounded-md">
-                          <span className="text-xs text-slate-500 block">Pauses</span>
+                          <span className="text-xs text-slate-500 block">Natural Pauses</span>
                           <span className="text-lg font-semibold text-slate-900">
                             {reviewDetails.metrics.pauses ?? 0}
                           </span>
                         </div>
                         <div className="p-3 bg-white border border-slate-200 rounded-md">
-                          <span className="text-xs text-slate-500 block">Possible Prolongations</span>
+                          <span className="text-xs text-slate-500 block">Prolongations / Blocks</span>
                           <span className="text-lg font-semibold text-slate-900">
                             {reviewDetails.metrics.prolongations ?? 0}
+                            <span className="text-xs font-normal text-slate-500">
+                              {" "} / {reviewDetails.metrics.blocks ?? 0} blk
+                            </span>
                           </span>
                         </div>
                       </div>
@@ -751,58 +770,101 @@ export function UserDashboard() {
 
                   {/* AI Speech Observations */}
                   <div>
-                    <h4 className="text-xs font-semibold text-slate-500 uppercase tracking-wider mb-2 flex items-center gap-1.5">
-                      <BrainCircuit className="w-3.5 h-3.5 text-indigo-500" />
-                      AI Speech Observations
-                    </h4>
-                    <div className="p-3 bg-indigo-50/60 border border-indigo-100 rounded-md text-xs text-indigo-950 leading-relaxed">
-                      {reviewDetails?.observation || "No automated observations recorded for this session."}
+                    <div className="flex items-center justify-between mb-2">
+                      <h4 className="text-xs font-semibold text-slate-500 uppercase tracking-wider flex items-center gap-1.5">
+                        <BrainCircuit className="w-3.5 h-3.5 text-indigo-500" />
+                        AI Speech Observations
+                      </h4>
+                      <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
+                        Automated AI Summary
+                      </span>
+                    </div>
+                    <div className="p-3 bg-indigo-50/60 border border-indigo-100 rounded-md text-xs text-indigo-950 leading-relaxed space-y-1.5">
+                      <p>
+                        {reviewDetails?.aiAnalysis?.patientFeedback ||
+                          reviewDetails?.observation ||
+                          "No automated observations recorded for this session."}
+                      </p>
                     </div>
                   </div>
 
                   {/* SLP Feedback */}
-                  <div>
-                    <h4 className="text-xs font-semibold text-slate-500 uppercase tracking-wider mb-2 flex items-center gap-1.5">
-                      <MessageSquare className="w-3.5 h-3.5 text-teal-600" />
-                      SLP Feedback
-                    </h4>
-                    {reviewDetails?.clinicianNote ? (
-                      <div className="p-4 bg-teal-50/70 border border-teal-200/80 rounded-md space-y-2">
-                        <p className="text-sm text-teal-950 whitespace-pre-wrap leading-relaxed font-normal">
-                          {reviewDetails.clinicianNote.note}
-                        </p>
-                        <div className="pt-2 border-t border-teal-200/50 flex items-center justify-between text-xs text-teal-700">
-                          <span className="flex items-center gap-1.5">
-                            {reviewDetails.slpProfile && (
-                              <Avatar
-                                src={reviewDetails.slpProfile.profile_image}
-                                name={reviewDetails.slpProfile.full_name}
-                                size="sm"
-                                theme="teal"
-                                className="w-5 h-5 text-[9px]"
-                              />
-                            )}
-                            <span>
-                              {reviewDetails.slpProfile?.full_name 
-                                ? `Reviewed by ${reviewDetails.slpProfile.full_name}${reviewDetails.slpProfile.professional_title ? ` (${reviewDetails.slpProfile.professional_title})` : ''}`
-                                : 'Reviewed by Speech Language Pathologist'}
-                            </span>
-                          </span>
-                          <span>
-                            {new Date(reviewDetails.clinicianNote.created_at).toLocaleDateString(undefined, {
-                              month: 'short',
-                              day: 'numeric',
-                              year: 'numeric'
-                            })}
+                  {(() => {
+                    const slpRev = extractSlpReviewDecision(reviewDetails?.aiAnalysis, reviewDetails?.clinicianNote);
+                    return (
+                      <div>
+                        <div className="flex items-center justify-between mb-2">
+                          <h4 className="text-xs font-semibold text-slate-500 uppercase tracking-wider flex items-center gap-1.5">
+                            <MessageSquare className="w-3.5 h-3.5 text-teal-600" />
+                            SLP Feedback & Clinical Guidance
+                          </h4>
+                          <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-teal-50 text-teal-800 border border-teal-200">
+                            Clinician-Reviewed
                           </span>
                         </div>
+                        {reviewDetails?.clinicianNote || slpRev.decision !== "pending" ? (
+                          <div className="p-4 bg-teal-50/70 border border-teal-200/80 rounded-md space-y-2.5">
+                            {slpRev.slpGuidance && (
+                              <p className="text-xs font-medium text-teal-900 bg-white/80 p-2.5 rounded border border-teal-100">
+                                {slpRev.slpGuidance}
+                              </p>
+                            )}
+                            {reviewDetails?.clinicianNote?.note && (
+                              <p className="text-sm text-teal-950 whitespace-pre-wrap leading-relaxed font-normal">
+                                {reviewDetails.clinicianNote.note}
+                              </p>
+                            )}
+                            {(slpRev.decision === "approved" || slpRev.decision === "modified") &&
+                              (slpRev.approvedExercise || reviewDetails?.session?.recommended_exercise) && (
+                                <div className="text-xs text-teal-900 bg-white/80 p-2.5 rounded border border-teal-100">
+                                  SLP-Approved Practice:{" "}
+                                  <strong>
+                                    {slpRev.approvedExercise || reviewDetails?.session?.recommended_exercise}
+                                  </strong>
+                                  {slpRev.approvedFocus ? ` • Focus: ${slpRev.approvedFocus}` : ""}
+                                </div>
+                              )}
+                            {slpRev.decision === "rejected" && (
+                              <p className="text-xs text-teal-800 italic">
+                                Your clinician reviewed the automated suggestion and updated your guidance above.
+                              </p>
+                            )}
+                            <div className="pt-2 border-t border-teal-200/50 flex items-center justify-between text-xs text-teal-700">
+                              <span className="flex items-center gap-1.5">
+                                {reviewDetails?.slpProfile && (
+                                  <Avatar
+                                    src={reviewDetails.slpProfile.profile_image}
+                                    name={reviewDetails.slpProfile.full_name}
+                                    size="sm"
+                                    theme="teal"
+                                    className="w-5 h-5 text-[9px]"
+                                  />
+                                )}
+                                <span>
+                                  {reviewDetails?.slpProfile?.full_name 
+                                    ? `Reviewed by ${reviewDetails.slpProfile.full_name}${reviewDetails.slpProfile.professional_title ? ` (${reviewDetails.slpProfile.professional_title})` : ''}`
+                                    : 'Reviewed by Speech Language Pathologist'}
+                                </span>
+                              </span>
+                              {reviewDetails?.clinicianNote?.created_at && (
+                                <span>
+                                  {new Date(reviewDetails.clinicianNote.created_at).toLocaleDateString(undefined, {
+                                    month: 'short',
+                                    day: 'numeric',
+                                    year: 'numeric'
+                                  })}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        ) : (
+                          <p className="text-xs text-slate-500 italic p-3 bg-slate-50 rounded-md">
+                            Review in progress. Clinician feedback will appear here once submitted.
+                          </p>
+                        )}
                       </div>
-                    ) : (
-                      <p className="text-xs text-slate-500 italic p-3 bg-slate-50 rounded-md">
-                        Review in progress. Clinician feedback will appear here once submitted.
-                      </p>
-                    )}
-                  </div>
+                    );
+                  })()}
                 </>
               )}
             </div>

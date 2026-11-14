@@ -10,6 +10,7 @@ export interface RecommendedPracticeProps {
   explanation?: string | null;
   patientFeedback?: string | null;
   observations?: Array<{ type: string; description: string }> | null;
+  isSlpApproved?: boolean;
 }
 
 export function RecommendedPracticeCard({
@@ -17,6 +18,7 @@ export function RecommendedPracticeCard({
   recommendedExercise,
   suggestedDurationMinutes,
   explanation,
+  isSlpApproved = false,
 }: RecommendedPracticeProps) {
   const targetExercise = getExerciseDetailsById(recommendedExercise);
   const effectiveExerciseTitle =
@@ -37,9 +39,20 @@ export function RecommendedPracticeCard({
 
   return (
     <div className="p-6 rounded-2xl border border-slate-200/80 bg-white shadow-2xs space-y-4">
-      <div className="flex items-center gap-2 text-xs font-medium text-indigo-600">
-        <Sparkles className="w-4 h-4 shrink-0" />
-        <span>Your Next Practice</span>
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 text-xs font-medium text-indigo-600">
+          <Sparkles className="w-4 h-4 shrink-0" />
+          <span>{isSlpApproved ? "SLP-Approved Next Practice" : "AI-Suggested Next Practice"}</span>
+        </div>
+        <span
+          className={`text-[11px] font-medium px-2 py-0.5 rounded-full border ${
+            isSlpApproved
+              ? "bg-teal-50 text-teal-800 border-teal-200"
+              : "bg-indigo-50 text-indigo-700 border-indigo-200"
+          }`}
+        >
+          {isSlpApproved ? "Reviewed & Approved by SLP" : "AI Guidance"}
+        </span>
       </div>
 
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">

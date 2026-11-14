@@ -61,7 +61,8 @@ interface SessionRecord {
     repetitions: number;
     pauses: number;
     prolongations: number;
-    speech_rate: number | string;
+    blocks?: number;
+    speech_rate: number | string | null;
   } | null;
 }
 
@@ -160,7 +161,7 @@ export function SLPSessions() {
             practice_level,
             profiles:user_id ( id, full_name, email, avatar_url ),
             exercises:exercise_id ( name ),
-            speech_metrics ( repetitions, pauses, prolongations, speech_rate )
+            speech_metrics ( repetitions, pauses, prolongations, blocks, speech_rate )
           `)
           .in('user_id', patientIds)
           .order('created_at', { ascending: false });
@@ -564,20 +565,51 @@ export function SLPSessions() {
                             {exerciseTitle}
                           </div>
 
-                          {/* Date & Duration */}
-                          <div className="flex items-center gap-2 text-xs text-slate-500">
+                          {/* Date, Duration & Direct-Audio Summary */}
+                          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
                             <span>{formatSessionDateTime(session.created_at)}</span>
                             <span>•</span>
                             <span className="flex items-center gap-1 font-mono">
                               <Clock className="w-3 h-3 text-slate-400" />
                               {formatDuration(session.duration)}
                             </span>
+                            {session.ai_analysis?.speechTiming?.activeSpeechDurationSec != null && (
+                              <>
+                                <span>•</span>
+                                <span className="text-[11px] text-slate-600">
+                                  Active {Number(session.ai_analysis.speechTiming.activeSpeechDurationSec).toFixed(1)}s
+                                </span>
+                              </>
+                            )}
+                            {session.speech_metrics && (
+                              <>
+                                <span>•</span>
+                                <span className="text-[11px] text-slate-500">
+                                  Rep {session.speech_metrics.repetitions ?? 0} · Prol {session.speech_metrics.prolongations ?? 0} · Blk {session.speech_metrics.blocks ?? 0}
+                                </span>
+                              </>
+                            )}
                           </div>
                         </div>
                       </div>
 
-                      {/* Right: Review Status Badge & Action */}
-                      <div className="flex items-center gap-2.5 shrink-0">
+                      {/* Right: Review & AI Decision Badges & Action */}
+                      <div className="flex flex-wrap items-center justify-end gap-2 shrink-0">
+                        {session.ai_analysis?.slpReview?.decision && session.ai_analysis.slpReview.decision !== "pending" ? (
+                          <span className={`text-[10px] px-2 py-0.5 rounded-full font-medium border ${
+                            session.ai_analysis.slpReview.decision === "approved"
+                              ? "bg-teal-50 text-teal-700 border-teal-200"
+                              : session.ai_analysis.slpReview.decision === "modified"
+                              ? "bg-indigo-50 text-indigo-700 border-indigo-200"
+                              : "bg-slate-100 text-slate-600 border-slate-200"
+                          }`}>
+                            AI {session.ai_analysis.slpReview.decision}
+                          </span>
+                        ) : session.recommended_exercise ? (
+                          <span className="text-[10px] px-2 py-0.5 rounded-full font-medium bg-indigo-50 text-indigo-700 border border-indigo-200">
+                            AI Suggestion
+                          </span>
+                        ) : null}
                         {isReviewed ? (
                           <Badge className="bg-emerald-100 text-emerald-800 hover:bg-emerald-100 font-normal text-xs py-0.5">
                             Reviewed
@@ -640,10 +672,12 @@ export function SLPSessions() {
                 setSelectedSessionId(null);
                 setSearchParams({});
               }}
-              onStatusChanged={(sessionId, newStatus) => {
+              onStatusChanged={(sessionId, newStatus, _updatedNote, updatedFields) => {
                 setSessions((prev) =>
                   prev.map((s) =>
-                    s.id === sessionId ? { ...s, review_status: newStatus } : s
+                    s.id === sessionId
+                      ? { ...s, review_status: newStatus, ...(updatedFields || {}) }
+                      : s
                   )
                 );
               }}

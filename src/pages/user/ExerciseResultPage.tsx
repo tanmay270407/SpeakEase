@@ -14,6 +14,7 @@ import { supabase } from "../../lib/supabase";
 import { formatDuration } from "../../lib/utils";
 import { getExerciseDetailsById, ExerciseDetail } from "../../data/exerciseDetailsData";
 import { ExerciseProgressTracker } from "../../components/ExerciseProgressTracker";
+import { extractSlpReviewDecision } from "../../services/ai/clinicalAssistantContext";
 
 export function ExerciseResultPage() {
   const { exerciseId, sessionId } = useParams<{ exerciseId: string; sessionId: string }>();
@@ -317,37 +318,68 @@ export function ExerciseResultPage() {
       </div>
 
       {/* Primary Metrics Grid */}
-      <div className="grid gap-6 sm:grid-cols-2">
-        <Card className="border-slate-200 shadow-sm">
-          <CardContent className="pt-6 flex items-center gap-4">
-            <div className="p-3 bg-slate-50 text-slate-600 rounded-md border border-slate-200">
-              <Clock className="w-5 h-5" />
-            </div>
-            <div>
-              <p className="text-sm font-medium text-slate-500">Duration</p>
-              {audioError ? (
-                <p className="text-sm font-semibold text-amber-700 bg-amber-50 px-2 py-1 rounded mt-1 border border-amber-200">
-                  Audio could not be saved.
-                </p>
-              ) : (
-                <p className="text-2xl font-semibold text-slate-900">{session ? formatDuration(session.duration) : "00:00"}</p>
-              )}
-            </div>
-          </CardContent>
-        </Card>
+      {(() => {
+        const activeSpeechSec =
+          aiAnalysis?.speechTiming?.activeSpeechDurationSec ??
+          aiAnalysis?.acousticAnalysis?.activeSpeechDurationSec ??
+          null;
+        const isDirectAudio =
+          aiAnalysis?.pipelineMode === "direct_audio" ||
+          aiAnalysis?.acousticAnalysis?.pipelineMode === "direct_audio" ||
+          !metrics?.speech_rate;
+        return (
+          <div className="grid gap-6 sm:grid-cols-2">
+            <Card className="border-slate-200 shadow-sm">
+              <CardContent className="pt-6 flex items-center gap-4">
+                <div className="p-3 bg-slate-50 text-slate-600 rounded-md border border-slate-200">
+                  <Clock className="w-5 h-5" />
+                </div>
+                <div>
+                  <p className="text-sm font-medium text-slate-500">Duration</p>
+                  {audioError ? (
+                    <p className="text-sm font-semibold text-amber-700 bg-amber-50 px-2 py-1 rounded mt-1 border border-amber-200">
+                      Audio could not be saved.
+                    </p>
+                  ) : (
+                    <p className="text-2xl font-semibold text-slate-900">
+                      {session ? formatDuration(session.duration) : "00:00"}
+                    </p>
+                  )}
+                </div>
+              </CardContent>
+            </Card>
 
-        <Card className="border-slate-200 shadow-sm">
-          <CardContent className="pt-6 flex items-center gap-4">
-            <div className="p-3 bg-slate-50 text-slate-600 rounded-md border border-slate-200">
-              <Activity className="w-5 h-5" />
-            </div>
-            <div>
-              <p className="text-sm font-medium text-slate-500">Speech Rate</p>
-              <p className="text-2xl font-semibold text-slate-900">{metrics?.speech_rate ? Math.round(Number(metrics.speech_rate)) : "--"} <span className="text-sm font-normal text-slate-500">wpm</span></p>
-            </div>
-          </CardContent>
-        </Card>
-      </div>
+            <Card className="border-slate-200 shadow-sm">
+              <CardContent className="pt-6 flex items-center gap-4">
+                <div className="p-3 bg-slate-50 text-slate-600 rounded-md border border-slate-200">
+                  <Activity className="w-5 h-5" />
+                </div>
+                <div>
+                  {isDirectAudio ? (
+                    <>
+                      <p className="text-sm font-medium text-slate-500">Active Speech</p>
+                      <p className="text-2xl font-semibold text-slate-900">
+                        {typeof activeSpeechSec === "number" ? `${activeSpeechSec.toFixed(1)}s` : "—"}
+                        <span className="text-sm font-normal text-slate-500 ml-1.5">
+                          ({metrics?.pauses ?? 0} natural pauses)
+                        </span>
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <p className="text-sm font-medium text-slate-500">Speech Rate</p>
+                      <p className="text-2xl font-semibold text-slate-900">
+                        {metrics?.speech_rate ? Math.round(Number(metrics.speech_rate)) : "--"}{" "}
+                        <span className="text-sm font-normal text-slate-500">wpm</span>
+                      </p>
+                    </>
+                  )}
+                </div>
+              </CardContent>
+            </Card>
+          </div>
+        );
+      })()}
 
       {/* Dynamic Practice Level Meter: Rendered only after real analysis is completed */}
       {hasAnalysisCompleted && metrics && (
@@ -358,8 +390,10 @@ export function ExerciseResultPage() {
       {hasAnalysisCompleted && metrics && (
         <Card className="border-slate-200 shadow-sm">
           <CardHeader>
-            <CardTitle className="text-lg">Fluency Metrics</CardTitle>
-            <CardDescription>Automated speech parameters recorded for this routine.</CardDescription>
+            <CardTitle className="text-lg">Speech Pattern Indicators</CardTitle>
+            <CardDescription>
+              Automated acoustic indicators recorded for this routine (non-diagnostic).
+            </CardDescription>
           </CardHeader>
           <CardContent>
             <div className="divide-y divide-slate-100">
@@ -368,12 +402,16 @@ export function ExerciseResultPage() {
                 <span className="font-semibold text-slate-900">{metrics.repetitions ?? 0}</span>
               </div>
               <div className="flex items-center justify-between py-3">
-                <span className="text-slate-600 text-sm">Pauses</span>
-                <span className="font-semibold text-slate-900">{metrics.pauses ?? 0}</span>
-              </div>
-              <div className="flex items-center justify-between py-3">
                 <span className="text-slate-600 text-sm">Possible prolongations</span>
                 <span className="font-semibold text-slate-900">{metrics.prolongations ?? 0}</span>
+              </div>
+              <div className="flex items-center justify-between py-3">
+                <span className="text-slate-600 text-sm">Possible blocks</span>
+                <span className="font-semibold text-slate-900">{metrics.blocks ?? 0}</span>
+              </div>
+              <div className="flex items-center justify-between py-3">
+                <span className="text-slate-600 text-sm">Natural pauses (normal speech timing)</span>
+                <span className="font-semibold text-slate-900">{metrics.pauses ?? 0}</span>
               </div>
             </div>
           </CardContent>
@@ -389,60 +427,115 @@ export function ExerciseResultPage() {
       />
 
       {/* AI Clinical Observations */}
-      {hasAnalysisCompleted && observation && (
+      {hasAnalysisCompleted && (aiAnalysis?.patientFeedback || observation) && (
         <Card className="border-slate-200 shadow-sm">
-          <CardHeader>
+          <CardHeader className="flex flex-row items-center justify-between gap-2">
             <CardTitle className="text-lg text-slate-900">AI Observation</CardTitle>
+            <span className="text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
+              AI-Generated Guidance
+            </span>
           </CardHeader>
-          <CardContent>
+          <CardContent className="space-y-2">
             <p className="text-slate-700 leading-relaxed text-sm">
-              "{observation}"
+              {aiAnalysis?.patientFeedback || `"${observation}"`}
             </p>
+            {aiAnalysis?.patientFriendlyExplanation && (
+              <p className="text-xs text-slate-500 leading-relaxed pt-2 border-t border-slate-100">
+                {aiAnalysis.patientFriendlyExplanation}
+              </p>
+            )}
           </CardContent>
         </Card>
       )}
 
-      {/* Recommended Next Practice Section */}
-      {hasAnalysisCompleted && (
-        <RecommendedPracticeCard
-          practiceFocus={aiAnalysis?.practiceFocus || aiAnalysis?.practice_focus || session?.practice_focus || "Smooth Pacing"}
-          recommendedExercise={aiAnalysis?.recommendedExercise || aiAnalysis?.recommended_exercise || session?.recommended_exercise || "Easy Onset & Gentle Voicing"}
-          suggestedDurationMinutes={aiAnalysis?.recommendedDuration || aiAnalysis?.recommended_duration || 3}
-          explanation={aiAnalysis?.recommendationReason || aiAnalysis?.recommendation_reason || "Your recent practice showed some pauses. This exercise can help you continue practicing controlled and comfortable speech flow."}
-          patientFeedback={aiAnalysis?.patientFeedback || aiAnalysis?.patient_feedback || "Good effort. Try maintaining a comfortable and steady pace during your next practice."}
-          observations={aiAnalysis?.observations}
-        />
-      )}
+      {/* Recommended Next Practice & Clinician Feedback */}
+      {(() => {
+        const slpRev = extractSlpReviewDecision(aiAnalysis, clinicianNote);
+        const isApprovedOrModified = slpRev.decision === "approved" || slpRev.decision === "modified";
+        const effectiveExercise = isApprovedOrModified
+          ? slpRev.approvedExercise || aiAnalysis?.recommendedExercise || session?.recommended_exercise
+          : aiAnalysis?.recommendedExercise || aiAnalysis?.recommended_exercise || session?.recommended_exercise;
+        const effectiveFocus = isApprovedOrModified
+          ? slpRev.approvedFocus || aiAnalysis?.practiceFocus || session?.practice_focus
+          : aiAnalysis?.practiceFocus || aiAnalysis?.practice_focus || session?.practice_focus;
+        const effectiveDuration = isApprovedOrModified
+          ? slpRev.approvedDuration || aiAnalysis?.recommendedDuration || session?.recommended_duration
+          : aiAnalysis?.recommendedDuration || aiAnalysis?.recommended_duration || session?.recommended_duration;
 
-      {/* Clinician Feedback */}
-      {clinicianNote && (
-        <Card className="border-teal-200 bg-teal-50/50 shadow-sm">
-          <CardHeader className="pb-3 border-b border-teal-100">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2 text-teal-800">
-                <MessageSquare className="w-5 h-5 text-teal-600" />
-                <CardTitle className="text-lg text-teal-950 font-semibold">Clinician Feedback</CardTitle>
-              </div>
-              <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-teal-100 text-teal-800">
-                Reviewed by SLP
-              </span>
-            </div>
-            <CardDescription className="text-teal-700 text-xs">
-              Reviewed on {new Date(clinicianNote.created_at).toLocaleDateString(undefined, {
-                weekday: 'long',
-                year: 'numeric',
-                month: 'long',
-                day: 'numeric'
-              })}
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="pt-4">
-            <p className="text-teal-950 leading-relaxed whitespace-pre-wrap text-sm font-normal">
-              {clinicianNote.note}
-            </p>
-          </CardContent>
-        </Card>
-      )}
+        return (
+          <>
+            {hasAnalysisCompleted &&
+              (slpRev.decision === "rejected" ? (
+                <Card className="border-slate-200 bg-slate-50/70 shadow-2xs">
+                  <CardContent className="p-5 text-xs text-slate-600 leading-relaxed">
+                    Your SLP reviewed this practice session and updated your next-step guidance below.
+                  </CardContent>
+                </Card>
+              ) : (
+                aiAnalysis?.feedbackStatus !== "unavailable" &&
+                (effectiveExercise || aiAnalysis?.pipelineMode !== "direct_audio") && (
+                  <RecommendedPracticeCard
+                    practiceFocus={effectiveFocus || "Smooth Pacing"}
+                    recommendedExercise={effectiveExercise || "Easy Onset & Gentle Voicing"}
+                    suggestedDurationMinutes={effectiveDuration || 3}
+                    explanation={
+                      (isApprovedOrModified && slpRev.slpGuidance) ||
+                      aiAnalysis?.nextPracticeSuggestion ||
+                      aiAnalysis?.recommendationReason ||
+                      aiAnalysis?.recommendation_reason ||
+                      "Your recent practice showed moments where gentle pacing can help support comfortable speech flow."
+                    }
+                    patientFeedback={aiAnalysis?.patientFeedback || aiAnalysis?.patient_feedback || null}
+                    observations={aiAnalysis?.observations}
+                    isSlpApproved={isApprovedOrModified}
+                  />
+                )
+              ))}
+
+            {(clinicianNote || slpRev.decision !== "pending") && (
+              <Card className="border-teal-200 bg-teal-50/50 shadow-sm">
+                <CardHeader className="pb-3 border-b border-teal-100">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-2 text-teal-800">
+                      <MessageSquare className="w-5 h-5 text-teal-600" />
+                      <CardTitle className="text-lg text-teal-950 font-semibold">Clinician Feedback</CardTitle>
+                    </div>
+                    <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-teal-100 text-teal-800">
+                      {slpRev.decision === "modified"
+                        ? "SLP Modified & Reviewed"
+                        : slpRev.decision === "approved"
+                        ? "SLP Approved & Reviewed"
+                        : "Reviewed by SLP"}
+                    </span>
+                  </div>
+                  {clinicianNote?.created_at && (
+                    <CardDescription className="text-teal-700 text-xs">
+                      Reviewed on {new Date(clinicianNote.created_at).toLocaleDateString(undefined, {
+                        weekday: 'long',
+                        year: 'numeric',
+                        month: 'long',
+                        day: 'numeric'
+                      })}
+                    </CardDescription>
+                  )}
+                </CardHeader>
+                <CardContent className="pt-4 space-y-2">
+                  {slpRev.slpGuidance && (
+                    <p className="text-xs font-medium text-teal-900 bg-white/80 p-2.5 rounded-lg border border-teal-100">
+                      {slpRev.slpGuidance}
+                    </p>
+                  )}
+                  {clinicianNote?.note && (
+                    <p className="text-teal-950 leading-relaxed whitespace-pre-wrap text-sm font-normal">
+                      {clinicianNote.note}
+                    </p>
+                  )}
+                </CardContent>
+              </Card>
+            )}
+          </>
+        );
+      })()}
 
       {/* Rate SLP Card if patient has connected SLP for this assigned exercise */}
       {activeSLP && (

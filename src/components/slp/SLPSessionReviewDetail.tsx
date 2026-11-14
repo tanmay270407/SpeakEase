@@ -11,6 +11,12 @@ import {
   MessageSquare,
   CheckCircle2,
   X,
+  BrainCircuit,
+  Sparkles,
+  Check,
+  Edit3,
+  XCircle,
+  Volume2,
 } from "lucide-react";
 import { AudioPlayer } from "../AudioPlayer";
 import { Avatar } from "../Avatar";
@@ -27,6 +33,7 @@ import {
   extractReliableSpokenWordCount,
   type FluencyScoreResult,
 } from "../../lib/practiceFluency";
+import { extractSlpReviewDecision } from "../../services/ai/clinicalAssistantContext";
 
 export interface SessionReviewItem {
   id: string;
@@ -34,6 +41,7 @@ export interface SessionReviewItem {
   exercise_id?: string | null;
   duration: number;
   review_status: string;
+  analysis_status?: string | null;
   created_at: string;
   transcript?: string | null;
   ai_analysis?: any;
@@ -54,7 +62,12 @@ interface SLPSessionReviewDetailProps {
   session: SessionReviewItem;
   slpId: string | null;
   onClose?: () => void;
-  onStatusChanged?: (sessionId: string, newStatus: string, updatedNote?: string) => void;
+  onStatusChanged?: (
+    sessionId: string,
+    newStatus: string,
+    updatedNote?: string,
+    updatedFields?: Partial<SessionReviewItem>
+  ) => void;
 }
 
 export function SLPSessionReviewDetail({
@@ -72,7 +85,15 @@ export function SLPSessionReviewDetail({
   const [previousFluency, setPreviousFluency] = useState<FluencyScoreResult | null>(null);
   const [savingNote, setSavingNote] = useState(false);
   const [saveSuccessMsg, setSaveSuccessMsg] = useState<string | null>(null);
+  const [saveErrorMsg, setSaveErrorMsg] = useState<string | null>(null);
   const [currentDuration, setCurrentDuration] = useState<number>(session.duration || 0);
+
+  // SLP Decision state for AI-generated suggestions
+  const [slpDecision, setSlpDecision] = useState<"pending" | "approved" | "modified" | "rejected">("pending");
+  const [approvedFocus, setApprovedFocus] = useState("");
+  const [approvedExercise, setApprovedExercise] = useState("");
+  const [approvedDuration, setApprovedDuration] = useState<string>("");
+  const [slpGuidance, setSlpGuidance] = useState("");
 
   // Sync duration if session prop updates
   useEffect(() => {
@@ -87,6 +108,7 @@ export function SLPSessionReviewDetail({
       try {
         setLoading(true);
         setSaveSuccessMsg(null);
+        setSaveErrorMsg(null);
 
         const [mRes, oRes, nRes] = await Promise.all([
           (supabase.from("speech_metrics") as any)
@@ -108,26 +130,49 @@ export function SLPSessionReviewDetail({
         const resolvedMetrics = mRes.data ? mRes.data.metrics || mRes.data : null;
         setMetrics(resolvedMetrics);
 
+        let resolvedAi: any = session.ai_analysis || null;
         if (oRes.data) {
           setObservation(oRes.data.observation_text || oRes.data.observation);
-          setAiAnalysis(
+          resolvedAi =
             oRes.data.ai_analysis ||
-              (oRes.data.practice_focus ? oRes.data : null) ||
-              session.ai_analysis ||
-              null
-          );
+            (oRes.data.practice_focus ? oRes.data : null) ||
+            session.ai_analysis ||
+            null;
+          setAiAnalysis(resolvedAi);
         } else {
           setObservation(null);
-          setAiAnalysis(session.ai_analysis || null);
+          setAiAnalysis(resolvedAi);
         }
 
-        if (nRes.data) {
-          setClinicianNote(nRes.data);
-          setClinicalNoteInput(nRes.data.note || "");
+        const resolvedNote = nRes.data || null;
+        if (resolvedNote) {
+          setClinicianNote(resolvedNote);
+          setClinicalNoteInput(resolvedNote.note || "");
         } else {
           setClinicianNote(null);
           setClinicalNoteInput("");
         }
+
+        const existingDecision = extractSlpReviewDecision(resolvedAi, resolvedNote);
+        setSlpDecision(existingDecision.decision);
+        setApprovedFocus(
+          existingDecision.approvedFocus ||
+            resolvedAi?.practiceFocus ||
+            session.practice_focus ||
+            ""
+        );
+        setApprovedExercise(
+          existingDecision.approvedExercise ||
+            resolvedAi?.recommendedExercise ||
+            session.recommended_exercise ||
+            ""
+        );
+        const initialDur =
+          existingDecision.approvedDuration ??
+          resolvedAi?.recommendedDuration ??
+          session.recommended_duration;
+        setApprovedDuration(initialDur !== null && initialDur !== undefined ? String(initialDur) : "");
+        setSlpGuidance(existingDecision.slpGuidance || "");
 
         // Fetch immediately preceding completed session for user-specific comparison
         if (session.user_id && session.created_at) {
@@ -187,7 +232,9 @@ export function SLPSessionReviewDetail({
                 prevAi?.processingStatus === "insufficient_evidence" ||
                 prevAi?.acousticAnalysis?.processingStatus === "insufficient_evidence";
 
-              const prevActiveSec = prevAi?.acousticAnalysis?.activeSpeechDurationSec;
+              const prevActiveSec =
+                prevAi?.speechTiming?.activeSpeechDurationSec ??
+                prevAi?.acousticAnalysis?.activeSpeechDurationSec;
               const prevConfidence =
                 typeof prevAi?.confidence === "number"
                   ? prevAi.confidence
@@ -232,27 +279,43 @@ export function SLPSessionReviewDetail({
     };
   }, [session.id, session.user_id, session.created_at, session.exercise_id]);
 
-  // Handle saving clinical notes & review status
+  // Handle saving clinical notes, SLP decision on AI suggestion, & review status
   const handleSaveReview = async (markAsReviewed: boolean) => {
     if (!session.id || !slpId) return;
     try {
       setSavingNote(true);
       setSaveSuccessMsg(null);
+      setSaveErrorMsg(null);
 
-      // 1. Upsert clinician note
+      const newStatus = markAsReviewed ? "REVIEWED" : "READY_FOR_REVIEW";
+      const trimmedNote = clinicalNoteInput.trim();
+      const effectiveDecision: "approved" | "modified" | "rejected" | "pending" =
+        slpDecision !== "pending"
+          ? slpDecision
+          : markAsReviewed && (aiAnalysis?.recommendedExercise || session.recommended_exercise)
+          ? "approved"
+          : "pending";
+
+      const parsedDuration = approvedDuration ? Number(approvedDuration) : null;
+      const validDuration =
+        parsedDuration !== null && Number.isFinite(parsedDuration) && parsedDuration > 0
+          ? Math.round(parsedDuration)
+          : null;
+
+      // 1. Upsert clinician note via Supabase client (ensuring client RLS persistence even if offline from custom backend)
       if (clinicianNote) {
         await (supabase.from("clinician_notes") as any)
           .update({
-            note: clinicalNoteInput,
+            note: trimmedNote,
             updated_at: new Date().toISOString(),
           })
           .eq("id", clinicianNote.id);
-      } else if (clinicalNoteInput.trim()) {
+      } else if (trimmedNote) {
         const { data: insertedNote } = await (supabase.from("clinician_notes") as any)
           .insert({
             session_id: session.id,
             clinician_id: slpId,
-            note: clinicalNoteInput,
+            note: trimmedNote,
           })
           .select()
           .single();
@@ -260,7 +323,6 @@ export function SLPSessionReviewDetail({
       }
 
       // 2. Update session review status
-      const newStatus = markAsReviewed ? "REVIEWED" : "READY_FOR_REVIEW";
       await (supabase.from("sessions") as any)
         .update({ review_status: newStatus })
         .eq("id", session.id);
@@ -275,17 +337,19 @@ export function SLPSessionReviewDetail({
             .eq("type", "SLP_REVIEW")
             .maybeSingle();
 
+          const notifBody = trimmedNote
+            ? `Clinical feedback: "${trimmedNote.slice(0, 100)}${trimmedNote.length > 100 ? "..." : ""}"`
+            : slpGuidance.trim()
+            ? `Clinical guidance: "${slpGuidance.trim().slice(0, 100)}${slpGuidance.trim().length > 100 ? "..." : ""}"`
+            : "Your speech language pathologist has reviewed your session.";
+
           if (!existingNotif) {
             await (supabase.from("notifications") as any).insert({
               user_id: session.user_id,
               session_id: session.id,
               type: "SLP_REVIEW",
               title: "Your SLP reviewed your practice session.",
-              message: clinicalNoteInput.trim()
-                ? `Clinical feedback: "${clinicalNoteInput.trim().slice(0, 100)}${
-                    clinicalNoteInput.trim().length > 100 ? "..." : ""
-                  }"`
-                : "Your speech language pathologist has reviewed your session.",
+              message: notifBody,
               is_read: false,
             });
           }
@@ -294,42 +358,90 @@ export function SLPSessionReviewDetail({
         }
       }
 
-      // 4. Trigger Corsair Review Sync & Event
-      try {
-        const {
-          data: { session: authSess },
-        } = await supabase.auth.getSession();
-        if (authSess) {
-          await fetch(`/api/corsair/sync/clinician_review`, {
-            method: "POST",
-            headers: {
-              Authorization: `Bearer ${authSess.access_token}`,
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({
-              sessionId: session.id,
-              slpId,
-              note: clinicalNoteInput.trim(),
-              status: newStatus,
-            }),
-          });
+      // 4. Authoritative backend review & SLP AI decision persistence + Corsair Audit Sync
+      let syncedReviewPayload: any = null;
+      const {
+        data: { session: authSess },
+      } = await supabase.auth.getSession();
+
+      if (authSess) {
+        const syncRes = await fetch(`/api/corsair/sync/clinician_review`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${authSess.access_token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            sessionId: session.id,
+            slpId,
+            note: trimmedNote,
+            status: newStatus,
+            aiSuggestionDecision: effectiveDecision,
+            approvedFocus: approvedFocus.trim() || null,
+            approvedExercise: approvedExercise.trim() || null,
+            approvedDuration: validDuration,
+            slpGuidance: slpGuidance.trim() || null,
+          }),
+        });
+
+        const syncJson = await syncRes.json().catch(() => ({}));
+        if (!syncRes.ok) {
+          throw new Error(syncJson?.error || `Failed to save clinician review (${syncRes.status})`);
         }
-      } catch (cErr) {
-        console.warn("Corsair review sync error:", cErr);
+        syncedReviewPayload = syncJson?.slpReview || null;
       }
 
-      // 5. Notify parent component to update list view
+      const nextSlpReview = syncedReviewPayload || {
+        decision: effectiveDecision,
+        approvedFocus:
+          effectiveDecision === "rejected"
+            ? null
+            : approvedFocus.trim() || aiAnalysis?.practiceFocus || session.practice_focus || null,
+        approvedExercise:
+          effectiveDecision === "rejected"
+            ? null
+            : approvedExercise.trim() || aiAnalysis?.recommendedExercise || session.recommended_exercise || null,
+        approvedDuration:
+          effectiveDecision === "rejected"
+            ? null
+            : validDuration ?? aiAnalysis?.recommendedDuration ?? session.recommended_duration ?? null,
+        slpGuidance: slpGuidance.trim() || null,
+        reviewedAt: new Date().toISOString(),
+        reviewedBySlpId: slpId,
+      };
+
+      const nextAiAnalysis = {
+        ...(aiAnalysis || {}),
+        slpReview: nextSlpReview,
+      };
+      setAiAnalysis(nextAiAnalysis);
+      setSlpDecision(nextSlpReview.decision);
+
+      // 5. Notify parent component to update list view cleanly
       if (onStatusChanged) {
-        onStatusChanged(session.id, newStatus, clinicalNoteInput);
+        onStatusChanged(session.id, newStatus, trimmedNote, {
+          ai_analysis: nextAiAnalysis,
+          practice_focus:
+            effectiveDecision === "rejected" ? null : nextSlpReview.approvedFocus ?? session.practice_focus,
+          recommended_exercise:
+            effectiveDecision === "rejected"
+              ? null
+              : nextSlpReview.approvedExercise ?? session.recommended_exercise,
+          recommended_duration:
+            effectiveDecision === "rejected"
+              ? null
+              : nextSlpReview.approvedDuration ?? session.recommended_duration,
+        });
       }
 
       setSaveSuccessMsg(
         markAsReviewed
-          ? "Clinical review saved and marked as reviewed."
-          : "Clinical note draft saved successfully."
+          ? "Clinical decision, feedback, and review status saved."
+          : "Clinical review draft saved successfully."
       );
     } catch (err: any) {
       console.error("Failed to save clinician review note:", err);
+      setSaveErrorMsg(err?.message || "Failed to save clinical review. Please try again.");
     } finally {
       setSavingNote(false);
     }
@@ -369,12 +481,29 @@ export function SLPSessionReviewDetail({
   });
 
   const durationSec = currentDuration;
-  const activeSpeechDurationSec = aiAnalysis?.acousticAnalysis?.activeSpeechDurationSec;
+  const speechTiming = aiAnalysis?.speechTiming || aiAnalysis?.acousticAnalysis?.speechTiming || null;
+  const pauseMeasurements = aiAnalysis?.pauseMeasurements || aiAnalysis?.acousticAnalysis?.pauseMetrics || aiAnalysis?.pauses?.metrics || null;
+  const spectralFeatures = aiAnalysis?.spectralFeatures || aiAnalysis?.acousticAnalysis?.spectralFeatures || null;
+  const activeSpeechDurationSec =
+    speechTiming?.activeSpeechDurationSec ??
+    aiAnalysis?.acousticAnalysis?.activeSpeechDurationSec ??
+    null;
+
+  const isDirectAudioMode =
+    aiAnalysis?.pipelineMode === "direct_audio" ||
+    aiAnalysis?.acousticAnalysis?.pipelineMode === "direct_audio" ||
+    speechTiming !== null;
+
+  const pauseCount = Number(pauseMeasurements?.pauseCount ?? metrics?.pauses ?? aiAnalysis?.pauses?.count ?? 0) || 0;
+  const meanPauseDurationSec =
+    typeof pauseMeasurements?.meanPauseDurationSec === "number"
+      ? pauseMeasurements.meanPauseDurationSec
+      : null;
 
   const verifiedRate = calculateVerifiedSpeakingRate({
     wordCount: rawWordCount,
     durationSec,
-    activeSpeechDurationSec,
+    activeSpeechDurationSec: activeSpeechDurationSec ?? undefined,
     storedWpm: metrics?.speech_rate ? Number(metrics.speech_rate) : aiAnalysis?.speechRate?.wpm,
   });
 
@@ -394,7 +523,7 @@ export function SLPSessionReviewDetail({
     hasMetrics: metrics !== null || aiAnalysis !== null,
     durationSec,
     wordCount: verifiedRate.reliableWordCount ?? 0,
-    activeSpeechDurationSec,
+    activeSpeechDurationSec: activeSpeechDurationSec ?? undefined,
     repCount,
     prolCount,
     blockCount,
@@ -410,6 +539,7 @@ export function SLPSessionReviewDetail({
     isInsufficientEvidence,
     aiAnalysis,
     durationSec,
+    activeSpeechDurationSec,
     wpm: verifiedRate.wpm,
     wordCount: verifiedRate.reliableWordCount,
     repCount,
@@ -417,6 +547,18 @@ export function SLPSessionReviewDetail({
     blockCount,
     modelConfidence,
   });
+
+  const feedbackStatus: string =
+    aiAnalysis?.feedbackStatus ||
+    (aiAnalysis?.patientFeedback ? "completed" : aiAnalysis?.groqSummary ? "partial_groq_only" : "unavailable");
+
+  const audioQualityWarnings: string[] = Array.isArray(aiAnalysis?.audioQualityWarnings)
+    ? aiAnalysis.audioQualityWarnings
+    : [];
+  const groqObservations: any[] = Array.isArray(aiAnalysis?.groqStructuredObservations)
+    ? aiAnalysis.groqStructuredObservations
+    : [];
+  const modelPrediction = aiAnalysis?.modelPrediction || null;
 
   const patientName = session.profiles?.full_name || session.profiles?.email || "Patient";
   const formattedDateTime = new Date(session.created_at).toLocaleDateString(undefined, {
@@ -450,13 +592,21 @@ export function SLPSessionReviewDetail({
               </Link>
             </div>
             <div className="text-xs text-slate-500">{session.profiles?.email}</div>
-            <div className="flex items-center gap-2 text-xs text-slate-500 mt-1">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 mt-1">
               <span>{formattedDateTime}</span>
               <span>•</span>
               <span className="flex items-center gap-1 font-mono font-medium text-slate-700">
                 <Clock className="w-3 h-3 text-slate-400" />
                 {durationSec > 0 ? formatDuration(durationSec) : "00:00"}
               </span>
+              {isDirectAudioMode && (
+                <>
+                  <span>•</span>
+                  <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-100 text-[10px] font-medium">
+                    Direct Audio Pipeline
+                  </span>
+                </>
+              )}
             </div>
           </div>
         </div>
@@ -479,13 +629,13 @@ export function SLPSessionReviewDetail({
         </div>
       </div>
 
-      <div className="p-6 space-y-5">
-        {/* Practice Session Complete / Review Banner */}
+      <div className="p-6 space-y-6">
+        {/* Session Context Banner */}
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <CheckCircle className="w-5 h-5 text-indigo-600 shrink-0" />
             <h1 className="text-lg sm:text-xl font-semibold text-slate-900">
-              Practice Session Complete
+              Clinical Session Review
             </h1>
           </div>
           {session.exercise_id && session.exercises?.name && (
@@ -502,159 +652,501 @@ export function SLPSessionReviewDetail({
           </div>
         ) : (
           <>
-            {/* 1. PRACTICE SUMMARY (Duration, Speaking Rate, Words Spoken) */}
-            <section aria-label="Practice Summary" className="grid grid-cols-3 gap-3">
-              <div className="p-4 rounded-2xl border border-slate-200/80 bg-white shadow-2xs">
-                <div className="flex items-center justify-between text-slate-400 mb-1">
-                  <span className="text-xs text-slate-500">Duration</span>
-                  <Clock className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
-                </div>
-                <p className="text-lg sm:text-xl font-semibold text-slate-900 tabular-nums">
-                  {durationSec > 0 ? formatDuration(durationSec) : "00:00"}
-                </p>
+            {/* SECTION A: MEASURED ACOUSTIC & TIMING DATA */}
+            <div className="space-y-4">
+              <div className="flex items-center justify-between">
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-600 flex items-center gap-1.5">
+                  <Activity className="w-3.5 h-3.5 text-indigo-600" />
+                  1. Measured Acoustic & Timing Data
+                </h2>
+                <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200">
+                  Measured Data
+                </span>
               </div>
 
-              <div className="p-4 rounded-2xl border border-slate-200/80 bg-white shadow-2xs">
-                <div className="flex items-center justify-between text-slate-400 mb-1">
-                  <span className="text-xs text-slate-500">Speaking Rate</span>
-                  <Activity className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
-                </div>
-                <p className="text-lg sm:text-xl font-semibold text-slate-900 tabular-nums">
-                  {verifiedRate.wpm !== null ? `${verifiedRate.wpm} WPM` : "—"}
-                </p>
-              </div>
+              {isDirectAudioMode || verifiedRate.wpm === null ? (
+                <section aria-label="Direct Audio Timing Summary" className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                  <div className="p-3.5 rounded-xl border border-slate-200/80 bg-white shadow-2xs">
+                    <span className="text-[11px] text-slate-500 block">Duration</span>
+                    <p className="text-base sm:text-lg font-semibold text-slate-900 tabular-nums mt-0.5">
+                      {durationSec > 0 ? formatDuration(durationSec) : "00:00"}
+                    </p>
+                  </div>
 
-              <div className="p-4 rounded-2xl border border-slate-200/80 bg-white shadow-2xs">
-                <div className="flex items-center justify-between text-slate-400 mb-1">
-                  <span className="text-xs text-slate-500">Words Spoken</span>
-                  <FileText className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
-                </div>
-                <p className="text-lg sm:text-xl font-semibold text-slate-900 tabular-nums">
-                  {verifiedRate.reliableWordCount !== null ? verifiedRate.reliableWordCount : "—"}
-                </p>
-              </div>
-            </section>
-
-            {/* 2. AUDIO RECORDING PLAYER */}
-            <section aria-label="Patient Recording">
-              <AudioPlayer
-                sessionId={session.id}
-                initialDuration={durationSec}
-                onDurationLoaded={handleAudioDurationLoaded}
-              />
-            </section>
-
-            {/* 3. PRACTICE FLUENCY SCORE */}
-            <section
-              aria-label="Practice Fluency Score"
-              className="p-5 rounded-2xl border border-slate-200/80 bg-white shadow-2xs space-y-3"
-            >
-              <div className="flex items-baseline justify-between gap-2">
-                <div>
-                  <h2 className="text-sm font-semibold text-slate-900">Practice Fluency Score</h2>
-                  <p className="text-[11px] text-slate-400">Non-diagnostic practice indicator</p>
-                </div>
-                <div className="text-right">
-                  {fluency.available && fluency.percentage !== null ? (
-                    <div className="flex items-baseline gap-2">
-                      <span className="text-xs font-medium text-slate-500">{fluency.status}</span>
-                      <span className="text-2xl font-semibold text-indigo-600 tabular-nums">
-                        {fluency.percentage}%
+                  <div className="p-3.5 rounded-xl border border-slate-200/80 bg-white shadow-2xs">
+                    <span className="text-[11px] text-slate-500 block">Active Speech</span>
+                    <p className="text-base sm:text-lg font-semibold text-slate-900 tabular-nums mt-0.5">
+                      {typeof activeSpeechDurationSec === "number"
+                        ? `${activeSpeechDurationSec.toFixed(1)}s`
+                        : "—"}
+                    </p>
+                    {typeof speechTiming?.speechRatioPercent === "number" && (
+                      <span className="text-[10px] text-slate-400">
+                        {speechTiming.speechRatioPercent}% of clip
                       </span>
+                    )}
+                  </div>
+
+                  <div className="p-3.5 rounded-xl border border-slate-200/80 bg-white shadow-2xs">
+                    <span className="text-[11px] text-slate-500 block">Natural Pauses</span>
+                    <p className="text-base sm:text-lg font-semibold text-slate-900 tabular-nums mt-0.5">
+                      {pauseCount}
+                    </p>
+                    <span className="text-[10px] text-slate-400">
+                      {meanPauseDurationSec !== null
+                        ? `Avg ${meanPauseDurationSec.toFixed(2)}s (normal timing)`
+                        : "Normal speech timing"}
+                    </span>
+                  </div>
+
+                  <div className="p-3.5 rounded-xl border border-slate-200/80 bg-white shadow-2xs">
+                    <span className="text-[11px] text-slate-500 block">Signal Clarity</span>
+                    <p className="text-base sm:text-lg font-semibold text-slate-900 tabular-nums mt-0.5">
+                      {typeof spectralFeatures?.snrDb === "number"
+                        ? `${spectralFeatures.snrDb.toFixed(1)} dB`
+                        : "—"}
+                    </p>
+                    {typeof speechTiming?.estimatedSyllableRatePerSec === "number" && (
+                      <span className="text-[10px] text-slate-400">
+                        ~{speechTiming.estimatedSyllableRatePerSec.toFixed(1)} syll/s
+                      </span>
+                    )}
+                  </div>
+                </section>
+              ) : (
+                <section aria-label="Practice Summary" className="grid grid-cols-3 gap-3">
+                  <div className="p-4 rounded-2xl border border-slate-200/80 bg-white shadow-2xs">
+                    <div className="flex items-center justify-between text-slate-400 mb-1">
+                      <span className="text-xs text-slate-500">Duration</span>
+                      <Clock className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
                     </div>
-                  ) : (
-                    <span className="text-sm font-medium text-slate-400">Score unavailable</span>
+                    <p className="text-lg sm:text-xl font-semibold text-slate-900 tabular-nums">
+                      {durationSec > 0 ? formatDuration(durationSec) : "00:00"}
+                    </p>
+                  </div>
+
+                  <div className="p-4 rounded-2xl border border-slate-200/80 bg-white shadow-2xs">
+                    <div className="flex items-center justify-between text-slate-400 mb-1">
+                      <span className="text-xs text-slate-500">Speaking Rate</span>
+                      <Activity className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+                    </div>
+                    <p className="text-lg sm:text-xl font-semibold text-slate-900 tabular-nums">
+                      {verifiedRate.wpm !== null ? `${verifiedRate.wpm} WPM` : "—"}
+                    </p>
+                  </div>
+
+                  <div className="p-4 rounded-2xl border border-slate-200/80 bg-white shadow-2xs">
+                    <div className="flex items-center justify-between text-slate-400 mb-1">
+                      <span className="text-xs text-slate-500">Words Spoken</span>
+                      <FileText className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+                    </div>
+                    <p className="text-lg sm:text-xl font-semibold text-slate-900 tabular-nums">
+                      {verifiedRate.reliableWordCount !== null ? verifiedRate.reliableWordCount : "—"}
+                    </p>
+                  </div>
+                </section>
+              )}
+
+              {audioQualityWarnings.length > 0 && (
+                <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  <div>
+                    <span className="font-semibold">Audio Quality Warning (Review Audio): </span>
+                    <span>{audioQualityWarnings.join(" • ")}</span>
+                  </div>
+                </div>
+              )}
+
+              {/* Audio Recording Player */}
+              <section aria-label="Patient Recording">
+                <div className="flex items-center gap-1.5 text-xs font-medium text-slate-600 mb-1.5">
+                  <Volume2 className="w-3.5 h-3.5 text-indigo-500" />
+                  <span>Patient Audio Recording (Primary Evidence)</span>
+                </div>
+                <AudioPlayer
+                  sessionId={session.id}
+                  initialDuration={durationSec}
+                  onDurationLoaded={handleAudioDurationLoaded}
+                />
+              </section>
+
+              {/* Automated Pattern Indicators */}
+              <section
+                aria-label="Speech Pattern Indicators"
+                className="p-4 rounded-2xl border border-slate-200/80 bg-white shadow-2xs space-y-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-sm font-semibold text-slate-900">Acoustic Pattern Indicators</h3>
+                  <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200">
+                    Automated Indicators — Requires SLP Confirmation
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-3">
+                  <div className="p-3 rounded-xl bg-slate-50/80">
+                    <span className="text-xs text-slate-500 block">Repetitions</span>
+                    <span className="text-lg font-semibold text-slate-900 tabular-nums mt-0.5 block">
+                      {hasAnalysisCompleted ? repCount : "—"}
+                    </span>
+                    {(metrics?.sound_repetitions != null || metrics?.syllable_repetitions != null) && (
+                      <span className="text-[10px] text-slate-400 block mt-0.5">
+                        Sound {metrics?.sound_repetitions ?? 0} · Syll {metrics?.syllable_repetitions ?? 0}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="p-3 rounded-xl bg-slate-50/80">
+                    <span className="text-xs text-slate-500 block">Prolongations</span>
+                    <span className="text-lg font-semibold text-slate-900 tabular-nums mt-0.5 block">
+                      {hasAnalysisCompleted ? prolCount : "—"}
+                    </span>
+                  </div>
+
+                  <div className="p-3 rounded-xl bg-slate-50/80">
+                    <span className="text-xs text-slate-500 block">Possible Blocks</span>
+                    <span className="text-lg font-semibold text-slate-900 tabular-nums mt-0.5 block">
+                      {hasAnalysisCompleted ? blockCount : "—"}
+                    </span>
+                    {blockCount > 0 && (
+                      <span className="text-[10px] text-amber-700 font-medium block mt-0.5">
+                        Listen to confirm
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {modelPrediction && (
+                  <div className="pt-2.5 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+                    <span>
+                      ML Classifier:{" "}
+                      {modelPrediction.supported && Array.isArray(modelPrediction.predicted_labels) && modelPrediction.predicted_labels.length > 0
+                        ? modelPrediction.predicted_labels.join(", ")
+                        : modelPrediction.supported
+                        ? "No high-confidence ML label flags"
+                        : "ML model unavailable for this session"}
+                    </span>
+                    <span className="text-[10px] text-slate-400">
+                      Uncalibrated indicator — verify with audio playback
+                    </span>
+                  </div>
+                )}
+              </section>
+
+              {/* Practice Fluency Score (honest direct-audio awareness) */}
+              {!isDirectAudioMode && (
+                <section
+                  aria-label="Practice Fluency Score"
+                  className="p-4 rounded-2xl border border-slate-200/80 bg-white shadow-2xs space-y-2.5"
+                >
+                  <div className="flex items-baseline justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-semibold text-slate-900">Practice Fluency Score</h3>
+                      <p className="text-[11px] text-slate-400">Non-diagnostic legacy transcript indicator</p>
+                    </div>
+                    <div className="text-right">
+                      {fluency.available && fluency.percentage !== null ? (
+                        <div className="flex items-baseline gap-2">
+                          <span className="text-xs font-medium text-slate-500">{fluency.status}</span>
+                          <span className="text-2xl font-semibold text-indigo-600 tabular-nums">
+                            {fluency.percentage}%
+                          </span>
+                        </div>
+                      ) : (
+                        <span className="text-xs font-medium text-slate-400">Score unavailable</span>
+                      )}
+                    </div>
+                  </div>
+                  {comparison && (
+                    <p
+                      className={`text-xs font-medium ${
+                        comparison.direction === "up"
+                          ? "text-emerald-600"
+                          : comparison.direction === "down"
+                          ? "text-amber-600"
+                          : "text-slate-500"
+                      }`}
+                    >
+                      {comparison.text}
+                    </p>
+                  )}
+                </section>
+              )}
+            </div>
+
+            {/* SECTION B: AI INTERPRETATIONS & SUGGESTED PRACTICE */}
+            <div className="space-y-3 pt-2 border-t border-slate-100">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-600 flex items-center gap-1.5">
+                  <BrainCircuit className="w-3.5 h-3.5 text-indigo-600" />
+                  2. AI Interpretations & Suggested Practice
+                </h2>
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
+                    AI-Generated Interpretation
+                  </span>
+                  <span
+                    className={`text-[11px] font-medium px-2 py-0.5 rounded-full border ${
+                      slpDecision === "approved"
+                        ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                        : slpDecision === "modified"
+                        ? "bg-indigo-50 text-indigo-700 border-indigo-200"
+                        : slpDecision === "rejected"
+                        ? "bg-slate-100 text-slate-700 border-slate-300"
+                        : "bg-amber-50 text-amber-800 border-amber-200"
+                    }`}
+                  >
+                    {slpDecision === "approved"
+                      ? "SLP Approved"
+                      : slpDecision === "modified"
+                      ? "SLP Modified"
+                      : slpDecision === "rejected"
+                      ? "SLP Rejected"
+                      : "Pending SLP Review"}
+                  </span>
+                </div>
+              </div>
+
+              <section
+                aria-label="AI Interpretations"
+                className="p-4 rounded-2xl border border-indigo-100/90 bg-indigo-50/30 space-y-3"
+              >
+                {feedbackStatus === "unavailable" && !aiAnalysis?.slpSummary ? (
+                  <p className="text-xs text-slate-600 leading-relaxed">
+                    {practiceFeedbackText}
+                  </p>
+                ) : (
+                  <>
+                    {feedbackStatus === "partial_groq_only" && (
+                      <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-1.5 rounded-lg">
+                        Partial AI output: Groq structured acoustic summary available; Gemini coaching narrative was unavailable.
+                      </div>
+                    )}
+
+                    {aiAnalysis?.groqSummary && (
+                      <div className="space-y-1">
+                        <span className="text-[11px] font-semibold text-slate-700 block">
+                          Groq Acoustic Pattern Summary
+                        </span>
+                        <p className="text-xs text-slate-700 leading-relaxed">{aiAnalysis.groqSummary}</p>
+                      </div>
+                    )}
+
+                    {groqObservations.length > 0 && (
+                      <ul className="space-y-1 text-xs text-slate-600 list-disc pl-4">
+                        {groqObservations.slice(0, 5).map((obs: any, idx: number) => (
+                          <li key={idx}>
+                            {typeof obs === "string"
+                              ? obs
+                              : `${obs.category ? `[${obs.category}] ` : ""}${obs.observation || obs.summary || JSON.stringify(obs)}`}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+
+                    {(aiAnalysis?.positiveObservation || aiAnalysis?.focusArea || aiAnalysis?.nextPracticeSuggestion) ? (
+                      <div className="grid gap-2 sm:grid-cols-3 pt-2 border-t border-indigo-100/80 text-xs">
+                        {aiAnalysis.positiveObservation && (
+                          <div className="p-2.5 rounded-xl bg-white border border-slate-200/70">
+                            <span className="text-[10px] font-semibold uppercase tracking-wider text-emerald-700 block mb-0.5">
+                              Positive Observation
+                            </span>
+                            <p className="text-slate-700 leading-relaxed">{aiAnalysis.positiveObservation}</p>
+                          </div>
+                        )}
+                        {aiAnalysis.focusArea && (
+                          <div className="p-2.5 rounded-xl bg-white border border-slate-200/70">
+                            <span className="text-[10px] font-semibold uppercase tracking-wider text-indigo-700 block mb-0.5">
+                              Practice Focus Area
+                            </span>
+                            <p className="text-slate-700 leading-relaxed">{aiAnalysis.focusArea}</p>
+                          </div>
+                        )}
+                        {aiAnalysis.nextPracticeSuggestion && (
+                          <div className="p-2.5 rounded-xl bg-white border border-slate-200/70">
+                            <span className="text-[10px] font-semibold uppercase tracking-wider text-teal-700 block mb-0.5">
+                              Next Exercise Suggestion
+                            </span>
+                            <p className="text-slate-700 leading-relaxed">{aiAnalysis.nextPracticeSuggestion}</p>
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <p className="text-xs text-slate-700 leading-relaxed">{practiceFeedbackText}</p>
+                    )}
+
+                    {aiAnalysis?.slpSummary && (
+                      <div className="pt-2 border-t border-indigo-100/80">
+                        <span className="text-[11px] font-semibold text-slate-700 block mb-0.5">
+                          AI Clinical-Support Summary
+                        </span>
+                        <p className="text-xs text-slate-600 leading-relaxed">{aiAnalysis.slpSummary}</p>
+                      </div>
+                    )}
+
+                    {(aiAnalysis?.recommendedExercise || session.recommended_exercise) && (
+                      <div className="pt-2 border-t border-indigo-100/80 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-700">
+                        <span className="flex items-center gap-1.5">
+                          <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
+                          AI Suggested Practice:{" "}
+                          <strong className="font-semibold text-slate-900">
+                            {aiAnalysis?.recommendedExercise || session.recommended_exercise}
+                          </strong>
+                          {(aiAnalysis?.recommendedDuration || session.recommended_duration) &&
+                            ` (${aiAnalysis?.recommendedDuration || session.recommended_duration} min)`}
+                        </span>
+                        {(aiAnalysis?.practiceFocus || session.practice_focus) && (
+                          <span className="text-teal-700 font-medium">
+                            Focus: {aiAnalysis?.practiceFocus || session.practice_focus}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </>
+                )}
+              </section>
+            </div>
+
+            {/* SECTION C: SLP CLINICAL DECISION & AUTHORITATIVE FEEDBACK */}
+            <section
+              aria-label="Clinician Decision & Notes"
+              className="p-5 rounded-2xl border border-teal-200/80 bg-white shadow-2xs space-y-4"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-700 flex items-center gap-2">
+                  <MessageSquare className="w-4 h-4 text-teal-600" />
+                  3. SLP Clinical Decision & Authoritative Feedback
+                </h3>
+                <div className="flex items-center gap-2">
+                  <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-teal-50 text-teal-800 border border-teal-200">
+                    SLP-Authored Clinical Record
+                  </span>
+                  {clinicianNote?.updated_at && (
+                    <span className="text-[11px] text-slate-400">
+                      Updated {new Date(clinicianNote.updated_at).toLocaleDateString()}
+                    </span>
                   )}
                 </div>
               </div>
 
-              <div className="h-2 w-full bg-slate-100 rounded-full overflow-hidden">
-                {fluency.available && fluency.percentage !== null && (
-                  <div
-                    className="h-full bg-indigo-600 rounded-full transition-all duration-300"
-                    style={{ width: `${fluency.percentage}%` }}
+              {/* Approve / Modify / Reject AI Suggestion controls */}
+              <div className="space-y-2.5 p-3.5 rounded-xl bg-slate-50 border border-slate-200/80">
+                <span className="text-xs font-semibold text-slate-800 block">
+                  Clinician Decision on AI Practice Suggestion
+                </span>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setSlpDecision("approved")}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+                      slpDecision === "approved"
+                        ? "bg-emerald-600 text-white border-emerald-600"
+                        : "bg-white text-slate-700 border-slate-200 hover:bg-slate-100"
+                    }`}
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    Approve Suggestion
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSlpDecision("modified")}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+                      slpDecision === "modified"
+                        ? "bg-indigo-600 text-white border-indigo-600"
+                        : "bg-white text-slate-700 border-slate-200 hover:bg-slate-100"
+                    }`}
+                  >
+                    <Edit3 className="w-3.5 h-3.5" />
+                    Modify Recommendation
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSlpDecision("rejected")}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+                      slpDecision === "rejected"
+                        ? "bg-slate-800 text-white border-slate-800"
+                        : "bg-white text-slate-700 border-slate-200 hover:bg-slate-100"
+                    }`}
+                  >
+                    <XCircle className="w-3.5 h-3.5" />
+                    Reject AI Suggestion
+                  </button>
+                </div>
+
+                {slpDecision === "modified" && (
+                  <div className="grid gap-3 sm:grid-cols-3 pt-2 border-t border-slate-200/80">
+                    <div>
+                      <label className="text-[11px] font-medium text-slate-600 block mb-1">
+                        Clinician-Approved Focus
+                      </label>
+                      <input
+                        type="text"
+                        value={approvedFocus}
+                        onChange={(e) => setApprovedFocus(e.target.value)}
+                        placeholder="e.g., Gentle Phrase Onset"
+                        className="w-full text-xs px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg focus:outline-hidden focus:ring-2 focus:ring-indigo-500/20"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[11px] font-medium text-slate-600 block mb-1">
+                        Clinician-Approved Exercise
+                      </label>
+                      <input
+                        type="text"
+                        value={approvedExercise}
+                        onChange={(e) => setApprovedExercise(e.target.value)}
+                        placeholder="e.g., Easy Onset & Gentle Voicing"
+                        className="w-full text-xs px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg focus:outline-hidden focus:ring-2 focus:ring-indigo-500/20"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[11px] font-medium text-slate-600 block mb-1">
+                        Suggested Duration (min)
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={60}
+                        value={approvedDuration}
+                        onChange={(e) => setApprovedDuration(e.target.value)}
+                        placeholder="e.g., 5"
+                        className="w-full text-xs px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg focus:outline-hidden focus:ring-2 focus:ring-indigo-500/20"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <div>
+                  <label className="text-[11px] font-medium text-slate-600 block mb-1">
+                    Brief Guidance for Patient (Optional — shown alongside approved exercise)
+                  </label>
+                  <input
+                    type="text"
+                    value={slpGuidance}
+                    onChange={(e) => setSlpGuidance(e.target.value)}
+                    placeholder="e.g., Take an unhurried breath before starting each phrase during your next session."
+                    className="w-full text-xs px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg focus:outline-hidden focus:ring-2 focus:ring-teal-500/20"
                   />
-                )}
+                </div>
               </div>
 
-              {comparison && (
-                <p
-                  className={`text-xs font-medium ${
-                    comparison.direction === "up"
-                      ? "text-emerald-600"
-                      : comparison.direction === "down"
-                      ? "text-amber-600"
-                      : "text-slate-500"
-                  }`}
-                >
-                  {comparison.text}
-                </p>
+              <div>
+                <label className="text-xs font-medium text-slate-700 block mb-1.5">
+                  Clinical Note & Session Feedback
+                </label>
+                <textarea
+                  rows={3}
+                  placeholder="Provide constructive clinical feedback, acoustic observations, or exercise guidance for the patient..."
+                  value={clinicalNoteInput}
+                  onChange={(e) => setClinicalNoteInput(e.target.value)}
+                  className="w-full text-xs p-3 border border-slate-200 rounded-lg focus:outline-hidden focus:ring-2 focus:ring-teal-500/20 focus:border-teal-500 transition-colors placeholder:text-slate-400"
+                />
+              </div>
+
+              {saveErrorMsg && (
+                <div className="p-2.5 rounded-md bg-red-50 border border-red-200 text-xs text-red-800 flex items-center gap-1.5">
+                  <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+                  <span>{saveErrorMsg}</span>
+                </div>
               )}
-            </section>
-
-            {/* 4. SPEECH PATTERNS (Repetitions, Prolongations, Possible Blocks) */}
-            <section
-              aria-label="Speech Patterns"
-              className="p-5 rounded-2xl border border-slate-200/80 bg-white shadow-2xs space-y-3"
-            >
-              <h2 className="text-sm font-semibold text-slate-900">Speech Patterns</h2>
-              <div className="grid grid-cols-3 gap-3">
-                <div className="p-3.5 rounded-xl bg-slate-50/80">
-                  <span className="text-xs text-slate-500 block">Repetitions</span>
-                  <span className="text-lg font-semibold text-slate-900 tabular-nums mt-0.5 block">
-                    {hasAnalysisCompleted ? repCount : "—"}
-                  </span>
-                </div>
-
-                <div className="p-3.5 rounded-xl bg-slate-50/80">
-                  <span className="text-xs text-slate-500 block">Prolongations</span>
-                  <span className="text-lg font-semibold text-slate-900 tabular-nums mt-0.5 block">
-                    {hasAnalysisCompleted ? prolCount : "—"}
-                  </span>
-                </div>
-
-                <div className="p-3.5 rounded-xl bg-slate-50/80">
-                  <span className="text-xs text-slate-500 block">Possible Blocks</span>
-                  <span className="text-lg font-semibold text-slate-900 tabular-nums mt-0.5 block">
-                    {hasAnalysisCompleted ? blockCount : "—"}
-                  </span>
-                </div>
-              </div>
-            </section>
-
-            {/* 5. PRACTICE FEEDBACK */}
-            <section
-              aria-label="Practice Feedback"
-              className="p-5 rounded-2xl border border-slate-200/80 bg-white shadow-2xs space-y-2"
-            >
-              <h2 className="text-sm font-semibold text-slate-900">Practice Feedback</h2>
-              <p className="text-sm text-slate-600 leading-relaxed">{practiceFeedbackText}</p>
-            </section>
-
-            {/* 6. CLINICIAN REVIEW & NOTES */}
-            <section
-              aria-label="Clinician Review & Notes"
-              className="p-5 rounded-2xl border border-slate-200/80 bg-white shadow-2xs space-y-3"
-            >
-              <div className="flex items-center justify-between">
-                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-700 flex items-center gap-2">
-                  <MessageSquare className="w-4 h-4 text-teal-600" />
-                  Clinician Review & Notes
-                </h3>
-                {clinicianNote?.updated_at && (
-                  <span className="text-[11px] text-slate-400">
-                    Updated {new Date(clinicianNote.updated_at).toLocaleDateString()}
-                  </span>
-                )}
-              </div>
-
-              <textarea
-                rows={3}
-                placeholder="Provide constructive clinical feedback, articulation notes, or exercise guidance for the patient..."
-                value={clinicalNoteInput}
-                onChange={(e) => setClinicalNoteInput(e.target.value)}
-                className="w-full text-xs p-3 border border-slate-200 rounded-lg focus:outline-hidden focus:ring-2 focus:ring-teal-500/20 focus:border-teal-500 transition-colors placeholder:text-slate-400"
-              />
 
               {saveSuccessMsg && (
                 <div className="p-2.5 rounded-md bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 flex items-center gap-1.5">

@@ -34,7 +34,7 @@ export function UserSessions() {
           .select(`
             *,
             exercises ( name ),
-            speech_metrics ( repetitions, pauses, prolongations, speech_rate )
+            speech_metrics ( repetitions, pauses, prolongations, blocks, speech_rate )
           `)
           .eq('user_id', profile.id)
           .order('created_at', { ascending: false });
