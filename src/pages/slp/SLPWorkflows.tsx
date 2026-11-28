@@ -45,6 +45,8 @@ export function SLPWorkflows() {
 
     if (session?.access_token) {
       loadLogs();
+    } else {
+      setLoading(false);
     }
   }, [session]);
 

@@ -1,17 +1,21 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { supabase } from "../../lib/supabase";
 import { useAuth } from "../../contexts/AuthContext";
 import { SLPAvailability, LiveSession } from "../../types/supabase";
 import { connectionService } from "../../services/connectionService";
 import {
-  generateAvailableSlots,
+  generateDaySlotsWithAvailability,
   verifyActivePatientAssignment,
   checkForSessionConflict,
   createCustomTimeSlot,
   validateCustomTimeSlot,
   calculateDynamicDefaultCustomStartTime,
   getLocalDateString,
+  generateUniqueMeetingId,
+  fetchBusySessionsForDate,
+  sendLiveSessionNotification,
   TimeSlot,
+  SlotWithAvailability,
   DAY_NAMES
 } from "../../lib/liveSessionUtils";
 import { Button } from "../ui/Button";
@@ -45,7 +49,9 @@ export function PatientBookSessionModal({
   const { profile } = useAuth();
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const isSubmittingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
+  const [warning, setWarning] = useState<string | null>(null);
 
   // Active SLP state
   const [activeAssignment, setActiveAssignment] = useState<any | null>(null);
@@ -61,8 +67,10 @@ export function PatientBookSessionModal({
   // Availability & Slots state
   const [availabilities, setAvailabilities] = useState<SLPAvailability[]>([]);
   const [existingSessions, setExistingSessions] = useState<LiveSession[]>([]);
-  const [availableSlots, setAvailableSlots] = useState<TimeSlot[]>([]);
+  const [daySlots, setDaySlots] = useState<SlotWithAvailability[]>([]);
   const [selectedSlot, setSelectedSlot] = useState<TimeSlot | null>(null);
+  const availableSlotCount = daySlots.filter((s) => s.isAvailable).length;
+  const busySlotCount = daySlots.filter((s) => !s.isAvailable).length;
 
   // Custom Time Mode state
   const [timeSelectionMode, setTimeSelectionMode] = useState<"slots" | "custom">("slots");
@@ -135,25 +143,20 @@ export function PatientBookSessionModal({
     initData();
   }, [isOpen, profile?.id]);
 
-  // 2. Fetch existing sessions for selected date to prevent conflicts
+  // 2. Fetch existing sessions for selected date to prevent conflicts (using local day range & privacy-safe busy slots RPC)
   useEffect(() => {
     if (!isOpen || !slpInfo?.id || !selectedDate || !profile?.id) return;
 
+    let cancelled = false;
     async function loadDateSessions() {
       try {
-        const startOfDay = `${selectedDate}T00:00:00.000Z`;
-        const endOfDay = `${selectedDate}T23:59:59.999Z`;
-
-        const { data, error: sessErr } = await (supabase.from("live_sessions") as any)
-          .select("*")
-          .or(`slp_id.eq.${slpInfo.id},patient_id.eq.${profile.id}`)
-          .gte("scheduled_start", startOfDay)
-          .lte("scheduled_end", endOfDay);
-
-        if (sessErr) {
-          console.error("Error fetching sessions for date:", sessErr);
-        } else {
-          setExistingSessions(data || []);
+        const busySessions = await fetchBusySessionsForDate(
+          slpInfo.id,
+          profile.id,
+          selectedDate
+        );
+        if (!cancelled) {
+          setExistingSessions(busySessions);
         }
       } catch (err) {
         console.error("Error checking date sessions:", err);
@@ -161,24 +164,27 @@ export function PatientBookSessionModal({
     }
 
     loadDateSessions();
+    return () => {
+      cancelled = true;
+    };
   }, [isOpen, slpInfo?.id, selectedDate, profile?.id]);
 
-  // 3. Recalculate available slots
+  // 3. Recalculate available & busy slots
   useEffect(() => {
     if (!selectedDate || availabilities.length === 0) {
-      setAvailableSlots([]);
+      setDaySlots([]);
       if (timeSelectionMode === "slots") setSelectedSlot(null);
       return;
     }
 
-    const slots = generateAvailableSlots(
+    const slots = generateDaySlotsWithAvailability(
       selectedDate,
       duration,
       availabilities,
       existingSessions
     );
 
-    setAvailableSlots(slots);
+    setDaySlots(slots);
     if (timeSelectionMode === "slots") setSelectedSlot(null);
   }, [selectedDate, duration, availabilities, existingSessions, timeSelectionMode]);
 
@@ -216,9 +222,16 @@ export function PatientBookSessionModal({
   }, [timeSelectionMode, customStartTime, selectedDate, duration, availabilities, existingSessions]);
 
   const handleSendBookingRequest = async () => {
+    // Prevent duplicate rapid submissions
+    if (isSubmittingRef.current || submitting) return;
     if (!profile?.id) return;
     if (!slpInfo?.id) {
       setError("No active Speech-Language Pathologist connected.");
+      return;
+    }
+
+    if (![30, 45, 60].includes(duration)) {
+      setError("Please select a valid session duration (30, 45, or 60 minutes).");
       return;
     }
 
@@ -227,16 +240,18 @@ export function PatientBookSessionModal({
       return;
     }
 
-    if (!selectedSlot) {
+    if (!selectedSlot || !selectedSlot.startISO || !selectedSlot.endISO) {
       setError("Please select an available time slot or valid custom time.");
       return;
     }
 
+    isSubmittingRef.current = true;
     try {
       setSubmitting(true);
       setError(null);
+      setWarning(null);
 
-      // Step 1: Verify active assignment authorization
+      // Step 1: Verify active assignment authorization (slpInfo.id = slps.id, profile.id = auth.uid())
       const isActiveAssignment = await verifyActivePatientAssignment(
         slpInfo.id,
         profile.id
@@ -246,7 +261,7 @@ export function PatientBookSessionModal({
         throw new Error("Cannot book session: You do not have an active care relationship with this SLP.");
       }
 
-      // Step 2: Authoritative Backend schedule & conflict check immediately before saving
+      // Step 2: Authoritative schedule & conflict check immediately before saving
       const conflictMsg = await checkForSessionConflict(
         slpInfo.id,
         profile.id,
@@ -259,7 +274,7 @@ export function PatientBookSessionModal({
       }
 
       // Step 3: Insert into live_sessions (status: 'pending', requested_by: 'patient')
-      const meetingId = `speakease-live-${Math.random().toString(36).substring(2, 10)}`;
+      const meetingId = generateUniqueMeetingId();
 
       const { data: newSession, error: insertErr } = await (supabase.from(
         "live_sessions"
@@ -282,32 +297,56 @@ export function PatientBookSessionModal({
         throw new Error(insertErr?.message || "Failed to create session booking request.");
       }
 
-      // Step 4: Notify SLP
-      if (slpInfo.user_id) {
-        const formattedDateStr = new Date(selectedSlot.startISO).toLocaleDateString("en-US", {
-          weekday: "short",
-          month: "short",
-          day: "numeric"
-        });
-
-        const notifMessage = `${profile.full_name || "Patient"} requested a ${duration}-min live session for ${formattedDateStr} at ${selectedSlot.startTimeStr}.`;
-
-        await (supabase.from("notifications") as any).insert({
-          user_id: slpInfo.user_id,
-          session_id: newSession.id,
-          type: "live_session_request",
-          title: "Live Session Request",
-          message: notifMessage,
-          is_read: false
-        });
+      // Step 4: Notify assigned SLP using slps.user_id (auth user ID) & notifications.live_session_id
+      let slpAuthUserId: string | null = slpInfo.user_id || null;
+      if (!slpAuthUserId) {
+        const { data: slpLookup } = await (supabase.from("slps") as any)
+          .select("user_id")
+          .eq("id", slpInfo.id)
+          .maybeSingle();
+        slpAuthUserId = slpLookup?.user_id || null;
       }
 
+      let notificationFailed = false;
+      if (slpAuthUserId) {
+        const notifRes = await sendLiveSessionNotification({
+          recipientUserId: slpAuthUserId,
+          liveSessionId: newSession.id,
+          type: "live_session_request",
+          title: "New Live Session Request",
+          message: "A patient has requested a live session. Please review and respond to the request."
+        });
+
+        if (!notifRes.ok) {
+          notificationFailed = true;
+          console.error("Booking created, but SLP notification insert failed:", notifRes.error);
+        }
+      } else {
+        notificationFailed = true;
+        console.error("Booking created, but assigned SLP user_id could not be resolved for slp_id:", slpInfo.id);
+      }
+
+      // Reset form state so duplicate submission cannot occur
+      setPurpose("");
+      setSelectedSlot(null);
+
       if (onSuccess) onSuccess();
-      onClose();
+
+      if (notificationFailed) {
+        // Booking is already saved in live_sessions and visible via Realtime; do not retry booking insert
+        setWarning("Your booking request was saved and sent to your SLP's Pending Requests, though the alert notification could not be delivered.");
+        setTimeout(() => {
+          setWarning(null);
+          onClose();
+        }, 2200);
+      } else {
+        onClose();
+      }
     } catch (err: any) {
       console.error("Patient booking request failed:", err);
       setError(err.message || "Failed to send live session request.");
     } finally {
+      isSubmittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -347,6 +386,13 @@ export function PatientBookSessionModal({
             <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-red-700 text-sm flex items-start gap-2.5">
               <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-red-600" />
               <span>{error}</span>
+            </div>
+          )}
+
+          {warning && (
+            <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-sm flex items-start gap-2.5">
+              <Info className="h-4 w-4 shrink-0 mt-0.5 text-amber-600" />
+              <span>{warning}</span>
             </div>
           )}
 
@@ -462,7 +508,7 @@ export function PatientBookSessionModal({
                           : "text-slate-600 hover:text-slate-900"
                       }`}
                     >
-                      Available Slots ({availableSlots.length})
+                      Available Slots ({availableSlotCount})
                     </button>
                     <button
                       type="button"
@@ -479,36 +525,70 @@ export function PatientBookSessionModal({
                 </div>
 
                 {timeSelectionMode === "slots" ? (
-                  /* Standard Available Slots Grid */
+                  /* Standard Available + Busy Slots Grid */
                   availabilities.length === 0 ? (
                     <div className="p-4 rounded-xl bg-slate-50 border border-dashed border-slate-300 text-center text-xs text-slate-500 space-y-1">
                       <p className="font-medium text-slate-700">No working hours listed</p>
                       <p>Your clinician has not set active availability for this schedule yet.</p>
                     </div>
-                  ) : availableSlots.length === 0 ? (
+                  ) : daySlots.length === 0 ? (
                     <div className="p-4 rounded-xl bg-amber-50/50 border border-amber-200/60 text-center text-xs text-amber-800 space-y-1">
-                      <p className="font-semibold text-amber-900">No available slots on {selectedDayName}</p>
-                      <p>All working hours on this date are either occupied or outside clinician schedule. Try "Choose Custom Time" or pick another date.</p>
+                      <p className="font-semibold text-amber-900">No slots on {selectedDayName}</p>
+                      <p>No clinician working hours remain for this date. Try "Choose Custom Time" or pick another date.</p>
                     </div>
                   ) : (
-                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-48 overflow-y-auto p-1 border rounded-xl border-slate-200 bg-slate-50/50">
-                      {availableSlots.map((slot) => {
-                        const isSelected = selectedSlot?.startISO === slot.startISO;
-                        return (
-                          <button
-                            key={slot.startISO}
-                            type="button"
-                            onClick={() => setSelectedSlot(slot)}
-                            className={`p-2.5 rounded-xl border text-xs font-semibold transition-all cursor-pointer text-center ${
-                              isSelected
-                                ? "bg-indigo-600 text-white border-indigo-600 shadow-xs"
-                                : "bg-white text-slate-800 border-slate-200 hover:border-indigo-300 hover:bg-indigo-50/30"
-                            }`}
-                          >
-                            {slot.startTimeStr} – {slot.endTimeStr}
-                          </button>
-                        );
-                      })}
+                    <div className="space-y-2">
+                      {busySlotCount > 0 && (
+                        <div className="flex items-center justify-between text-[11px] text-slate-500 px-1">
+                          <span>
+                            {availableSlotCount} available · {busySlotCount} unavailable/busy
+                          </span>
+                          <span>Busy slots cannot be booked</span>
+                        </div>
+                      )}
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-48 overflow-y-auto p-1.5 border rounded-xl border-slate-200 bg-slate-50/50">
+                        {daySlots.map((slot) => {
+                          const isSelected = selectedSlot?.startISO === slot.startISO;
+                          if (!slot.isAvailable) {
+                            return (
+                              <button
+                                key={slot.startISO}
+                                type="button"
+                                disabled
+                                title="This time slot is unavailable"
+                                className="p-2 rounded-xl border border-slate-200 bg-slate-100/90 text-slate-400 text-xs font-medium text-center cursor-not-allowed flex flex-col items-center justify-center gap-0.5"
+                              >
+                                <span className="line-through">
+                                  {slot.startTimeStr} – {slot.endTimeStr}
+                                </span>
+                                <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                                  {slot.conflictStatus === "pending" ? "Pending" : "Busy"}
+                                </span>
+                              </button>
+                            );
+                          }
+
+                          return (
+                            <button
+                              key={slot.startISO}
+                              type="button"
+                              onClick={() => setSelectedSlot(slot)}
+                              className={`p-2.5 rounded-xl border text-xs font-semibold transition-all cursor-pointer text-center ${
+                                isSelected
+                                  ? "bg-indigo-600 text-white border-indigo-600 shadow-xs"
+                                  : "bg-white text-slate-800 border-slate-200 hover:border-indigo-300 hover:bg-indigo-50/30"
+                              }`}
+                            >
+                              {slot.startTimeStr} – {slot.endTimeStr}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      {availableSlotCount === 0 && (
+                        <p className="text-xs text-amber-700 font-medium px-1">
+                          All working hours on {selectedDayName} are currently occupied. Try another date or a shorter duration.
+                        </p>
+                      )}
                     </div>
                   )
                 ) : (

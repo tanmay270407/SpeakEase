@@ -127,8 +127,7 @@ function getGeminiClient(): GoogleGenAI | null {
 }
 
 const GEMINI_ANALYSIS_MODELS = [
-  "gemini-2.5-flash",
-  "gemini-flash-latest",
+  "gemini-4-hydrogen",
 ];
 
 const GROQ_FALLBACK_MODELS = [
@@ -648,8 +647,8 @@ Return a valid JSON object matching this exact structure:
           config: {
             systemInstruction,
             responseMimeType: "application/json",
-            thinkingConfig: { thinkingBudget: 0 },
-            abortSignal: AbortSignal.timeout(8000),
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            abortSignal: AbortSignal.timeout(20000),
           },
         });
 
@@ -1159,7 +1158,7 @@ Requirements:
           responseMimeType: "application/json",
           responseSchema,
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          abortSignal: AbortSignal.timeout(10000),
+          abortSignal: AbortSignal.timeout(20000),
         },
       });
 

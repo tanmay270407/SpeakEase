@@ -39,20 +39,12 @@ export function ProtectedRoute({ children, allowedRoles, demoOnly }: ProtectedRo
     return <>{children}</>;
   }
 
-  // 2. Admin access check
-  if (allowedRoles?.includes('ADMIN')) {
-    if (profile.role === 'ADMIN' || isDemoAccount) {
+  // 2. Admin & Demo Account Role Resolution
+  if (isDemoAccount) {
+    // Demo presentation account can access ADMIN routes and whichever role (USER/SLP) is currently active
+    if (allowedRoles?.includes('ADMIN')) {
       return <>{children}</>;
     }
-    if (profile.role === 'SLP') {
-      return <Navigate to="/slp" replace />;
-    }
-    return <Navigate to="/dashboard" replace />;
-  }
-
-  // 3. Demo Account Role Resolution
-  // The verified demo presenter account can dynamically access both Patient and SLP experiences
-  if (isDemoAccount) {
     if (allowedRoles && !allowedRoles.includes(demoRole)) {
       if (demoRole === 'SLP') {
         return <Navigate to="/slp" replace />;
@@ -62,13 +54,14 @@ export function ProtectedRoute({ children, allowedRoles, demoOnly }: ProtectedRo
     return <>{children}</>;
   }
 
-  // 4. Strict Security for Normal Accounts
-  // Normal USER and SLP accounts can NEVER switch roles or access unauthorized areas
+  // 3. Strict Role Check for Normal Accounts (supports single-role and multi-role routes like ['SLP', 'ADMIN'])
   if (allowedRoles && !allowedRoles.includes(profile.role)) {
     if (profile.role === 'SLP') {
       return <Navigate to="/slp" replace />;
     } else if (profile.role === 'USER') {
       return <Navigate to="/dashboard" replace />;
+    } else if (profile.role === 'ADMIN') {
+      return <Navigate to="/admin/users" replace />;
     }
     return <Navigate to="/" replace />;
   }

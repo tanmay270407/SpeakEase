@@ -1,5 +1,5 @@
 import { spawnSync } from "child_process";
-import { GoogleGenAI } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 import { analyzeAudioAcoustics } from "./acousticAudioAnalyzer";
 import { analyzeAudioWithPythonMLService } from "./stammeringDetectionClient";
 import { processDirectAudioWithGroq, type DirectAudioGroqResult } from "./groqService";
@@ -63,15 +63,17 @@ export interface SpeechAnalysisPipelineOutput {
   observation: string;
 }
 
-const ai = process.env.GEMINI_API_KEY
-  ? new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY,
-      httpOptions: {
-        headers: { "User-Agent": "aistudio-build" },
-        retryOptions: { attempts: 1 },
-      },
-    })
-  : null;
+function getGeminiClient(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) return null;
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: { "User-Agent": "aistudio-build" },
+      retryOptions: { attempts: 1 },
+    },
+  });
+}
 
 export function calculatePracticeLevel(metrics?: {
   repetitions?: number | null;
@@ -118,7 +120,8 @@ export function calculatePracticeLevel(metrics?: {
  * NOT used in the live patient speech analysis pipeline (`runSpeechAnalysisPipeline`).
  */
 export async function fallbackGeminiTranscription(audioBuffer: Buffer, mimeType: string) {
-  if (!ai) return null;
+  const gemini = getGeminiClient();
+  if (!gemini) return null;
   const base64Audio = audioBuffer.toString("base64");
   const effectiveMime = mimeType ? mimeType.split(";")[0].trim() : "audio/webm";
 
@@ -128,9 +131,10 @@ Transcribe only what is spoken in the audio (preserving any repeated words or sy
   "transcript": "<verbatim spoken words or empty string>"
 }`;
 
-  for (const model of ["gemini-2.5-flash", "gemini-flash-latest"]) {
+  const models = ["gemini-3.5-transcribe", "gemini-4-hydrogen"];
+  for (const model of models) {
     try {
-      const response = await ai.models.generateContent({
+      const response = await gemini.models.generateContent({
         model,
         contents: [
           {
@@ -143,8 +147,10 @@ Transcribe only what is spoken in the audio (preserving any repeated words or sy
         ],
         config: {
           responseMimeType: "application/json",
-          thinkingConfig: { thinkingBudget: 0 },
-          abortSignal: AbortSignal.timeout(8000),
+          ...(model === "gemini-4-hydrogen"
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+            : {}),
+          abortSignal: AbortSignal.timeout(20000),
         },
       });
 

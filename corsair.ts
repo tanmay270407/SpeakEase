@@ -1,28 +1,29 @@
-import dotenv from "dotenv";
-dotenv.config();
-
+import "dotenv/config";
+import crypto from "crypto";
 import { createCorsair } from 'corsair';
 import { Pool } from 'pg';
 import { z } from 'zod';
 
-const POOLER_DB_URL = "postgresql://postgres.dbpcjfhrswhphitltpgb:SpeakEase%401234@aws-0-ap-south-1.pooler.supabase.com:6543/postgres";
-const rawDbUrl = process.env.DATABASE_URL;
+const rawDbUrl = process.env.DATABASE_URL?.trim();
 const isPlaceholder =
   !rawDbUrl ||
   rawDbUrl.includes("YOUR_POSTGRES_URL") ||
   rawDbUrl.includes("[YOUR-PASSWORD]") ||
-  rawDbUrl.includes("YOUR-PASSWORD") ||
-  rawDbUrl.includes("db.dbpcjfhrswhphitltpgb.supabase.co");
-const dbUrl = isPlaceholder ? POOLER_DB_URL : rawDbUrl;
+  rawDbUrl.includes("YOUR-PASSWORD");
 
-// Initialize Postgres connection
-const pool = new Pool({ 
-  connectionString: dbUrl,
-  ssl: { rejectUnauthorized: false }
-});
-pool.on("error", (err) => {
-  console.warn("[corsair pg pool notice]:", err.message);
-});
+// Initialize Postgres connection only when DATABASE_URL is explicitly configured
+const pool = !isPlaceholder
+  ? new Pool({
+      connectionString: rawDbUrl,
+      ssl: { rejectUnauthorized: false }
+    })
+  : null;
+
+if (pool) {
+  pool.on("error", (err) => {
+    console.warn("[corsair pg pool notice]:", err.message);
+  });
+}
 
 // Prevent Corsair dev hub polling loop from failing when running in cloud/container environments
 const corsairApiKey = process.env.CORSAIR_API_KEY?.trim();
@@ -138,8 +139,8 @@ export const corsairClient = createCorsair({
       }
     }
   ],
-  database: pool,
-  kek: process.env.CORSAIR_KEK || '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+  ...(pool ? { database: pool } : {}),
+  kek: process.env.CORSAIR_KEK?.trim() || crypto.randomBytes(32).toString('hex'),
   ...(process.env.CORSAIR_API_KEY?.trim() && process.env.CORSAIR_SIGNING_SECRET?.trim() ? {
     hub: {
       projectApiKey: process.env.CORSAIR_API_KEY.trim(),

@@ -18,6 +18,11 @@ export interface TimeSlot {
   endISO: string;       // ISO 8601 string for DB
 }
 
+export interface SlotWithAvailability extends TimeSlot {
+  isAvailable: boolean;
+  conflictStatus?: "pending" | "confirmed";
+}
+
 /**
  * Format string "HH:MM:SS" or "HH:MM" into "hh:mm AM/PM"
  */
@@ -53,24 +58,23 @@ export function getLocalDateString(d: Date = new Date()): string {
 }
 
 /**
- * Generate discrete time slots from SLP weekly availability & existing booked sessions.
+ * Generate all future working-hour slots for a date, marking occupied slots as busy/unavailable
+ * so both SLPs and patients can see available and busy time slots clearly.
  */
-export function generateAvailableSlots(
+export function generateDaySlotsWithAvailability(
   dateStr: string, // "YYYY-MM-DD"
   durationMinutes: number, // 30, 45, 60
   availabilities: SLPAvailability[],
   existingSessions: LiveSession[]
-): TimeSlot[] {
+): SlotWithAvailability[] {
   if (!dateStr) return [];
-  
-  // Parse date safely in local time
+
   const [year, month, day] = dateStr.split("-").map(Number);
   if (!year || !month || !day) return [];
 
   const targetDate = new Date(year, month - 1, day);
-  const dayOfWeek = targetDate.getDay(); // 0 = Sunday, 1 = Monday, etc.
+  const dayOfWeek = targetDate.getDay();
 
-  // Filter active availabilities for target day of week
   const dayAvailabilities = availabilities.filter(
     (a) => a.day_of_week === dayOfWeek && a.is_available
   );
@@ -78,7 +82,9 @@ export function generateAvailableSlots(
   if (dayAvailabilities.length === 0) return [];
 
   const now = new Date();
-  const slots: TimeSlot[] = [];
+  const minStartAllowed = new Date(now.getTime() + 2 * 60 * 1000);
+  const slots: SlotWithAvailability[] = [];
+  const seenStarts = new Set<string>();
 
   for (const avail of dayAvailabilities) {
     if (!avail.start_time || !avail.end_time) continue;
@@ -91,48 +97,75 @@ export function generateAvailableSlots(
 
     if (windowEnd <= windowStart) continue;
 
-    // Slot increment interval (e.g. 15 or 30 mins)
     const stepMs = 30 * 60 * 1000;
     const durationMs = durationMinutes * 60 * 1000;
-
     let currentStartMs = windowStart.getTime();
 
     while (currentStartMs + durationMs <= windowEnd.getTime()) {
       const slotStart = new Date(currentStartMs);
       const slotEnd = new Date(currentStartMs + durationMs);
+      const startISO = slotStart.toISOString();
 
-      // Rule 1: Slot must be in the future (at least 2 mins ahead of now)
-      const minStartAllowed = new Date(now.getTime() + 2 * 60 * 1000);
-      const isInFuture = slotStart >= minStartAllowed;
+      if (slotStart >= minStartAllowed && !seenStarts.has(startISO)) {
+        seenStarts.add(startISO);
 
-      if (isInFuture) {
-        // Rule 2: No overlap with any existing pending/confirmed session for SLP or Patient
-        const hasConflict = existingSessions.some((session) => {
-          if (session.status === "cancelled" || session.status === "rejected") {
+        const conflictingSession = existingSessions.find((session) => {
+          if (
+            session.status === "cancelled" ||
+            session.status === "rejected" ||
+            session.status === "completed"
+          ) {
             return false;
           }
           const sessStart = new Date(session.scheduled_start).getTime();
           const sessEnd = new Date(session.scheduled_end).getTime();
-
-          // Overlap check: slotStart < sessEnd AND slotEnd > sessStart
           return slotStart.getTime() < sessEnd && slotEnd.getTime() > sessStart;
         });
 
-        if (!hasConflict) {
-          slots.push({
-            startTimeStr: formatTime24to12(formatTimeFromDate(slotStart)),
-            endTimeStr: formatTime24to12(formatTimeFromDate(slotEnd)),
-            startISO: slotStart.toISOString(),
-            endISO: slotEnd.toISOString()
-          });
-        }
+        slots.push({
+          startTimeStr: formatTime24to12(formatTimeFromDate(slotStart)),
+          endTimeStr: formatTime24to12(formatTimeFromDate(slotEnd)),
+          startISO,
+          endISO: slotEnd.toISOString(),
+          isAvailable: !conflictingSession,
+          conflictStatus:
+            conflictingSession?.status === "confirmed" || conflictingSession?.status === "pending"
+              ? conflictingSession.status
+              : undefined
+        });
       }
 
       currentStartMs += stepMs;
     }
   }
 
-  return slots;
+  return slots.sort(
+    (a, b) => new Date(a.startISO).getTime() - new Date(b.startISO).getTime()
+  );
+}
+
+/**
+ * Generate discrete available time slots from SLP weekly availability & existing booked sessions.
+ */
+export function generateAvailableSlots(
+  dateStr: string, // "YYYY-MM-DD"
+  durationMinutes: number, // 30, 45, 60
+  availabilities: SLPAvailability[],
+  existingSessions: LiveSession[]
+): TimeSlot[] {
+  return generateDaySlotsWithAvailability(
+    dateStr,
+    durationMinutes,
+    availabilities,
+    existingSessions
+  )
+    .filter((s) => s.isAvailable)
+    .map(({ startTimeStr, endTimeStr, startISO, endISO }) => ({
+      startTimeStr,
+      endTimeStr,
+      startISO,
+      endISO
+    }));
 }
 
 /**
@@ -347,101 +380,326 @@ export async function verifyActivePatientAssignment(
 }
 
 /**
- * Perform authoritative backend availability & conflict check before creating
+ * Generate a collision-resistant unique meeting ID for a live session.
+ */
+export function generateUniqueMeetingId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `speakease-live-${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+  }
+  const rand = Math.random().toString(36).slice(2, 10);
+  const ts = Date.now().toString(36);
+  return `speakease-live-${ts}-${rand}`;
+}
+
+/**
+ * Compute UTC ISO boundaries corresponding to a local calendar date "YYYY-MM-DD".
+ * Prevents missing sessions near midnight UTC in non-UTC timezones.
+ */
+export function getLocalDayRangeISO(dateStr: string): { startISO: string; endISO: string } {
+  const [year, month, day] = dateStr.split("-").map(Number);
+  if (!year || !month || !day) {
+    return {
+      startISO: `${dateStr}T00:00:00.000Z`,
+      endISO: `${dateStr}T23:59:59.999Z`
+    };
+  }
+  const startLocal = new Date(year, month - 1, day, 0, 0, 0, 0);
+  const endLocal = new Date(year, month - 1, day, 23, 59, 59, 999);
+  return {
+    startISO: startLocal.toISOString(),
+    endISO: endLocal.toISOString()
+  };
+}
+
+/**
+ * Fetch busy sessions (pending/confirmed) for a specific local date for both SLP and patient.
+ * Uses the privacy-preserving get_slp_busy_slots RPC so patients can see occupied clinician
+ * slots without accessing other patients' private session details.
+ */
+export async function fetchBusySessionsForDate(
+  slpId: string,
+  patientId: string | null | undefined,
+  dateStr: string
+): Promise<LiveSession[]> {
+  const { startISO, endISO } = getLocalDayRangeISO(dateStr);
+  const mergedMap = new Map<string, LiveSession>();
+
+  // 1. Fetch SLP busy slots via secure RPC (with graceful fallback to direct table query)
+  try {
+    const { data: rpcSlots, error: rpcErr } = await (supabase as any).rpc("get_slp_busy_slots", {
+      p_slp_id: slpId,
+      p_start: startISO,
+      p_end: endISO
+    });
+
+    if (!rpcErr && Array.isArray(rpcSlots)) {
+      for (const slot of rpcSlots) {
+        mergedMap.set(slot.id, {
+          id: slot.id,
+          slp_id: slpId,
+          patient_id: "",
+          scheduled_start: slot.scheduled_start,
+          scheduled_end: slot.scheduled_end,
+          duration: 30,
+          status: slot.status,
+          requested_by: "patient"
+        });
+      }
+    } else {
+      const { data: directSlp } = await (supabase.from("live_sessions") as any)
+        .select("id, slp_id, patient_id, scheduled_start, scheduled_end, duration, status, requested_by")
+        .eq("slp_id", slpId)
+        .in("status", ["pending", "confirmed"])
+        .lt("scheduled_start", endISO)
+        .gt("scheduled_end", startISO);
+
+      for (const s of directSlp || []) {
+        mergedMap.set(s.id, s);
+      }
+    }
+  } catch (err) {
+    console.warn("Error fetching SLP busy slots:", err);
+  }
+
+  // 2. Fetch patient's busy sessions for that day via privacy-safe RPC (with direct query fallback)
+  if (patientId && patientId.trim() !== "") {
+    try {
+      const { data: patRpcSlots, error: patRpcErr } = await (supabase as any).rpc(
+        "get_patient_busy_slots",
+        {
+          p_patient_id: patientId,
+          p_start: startISO,
+          p_end: endISO
+        }
+      );
+
+      if (!patRpcErr && Array.isArray(patRpcSlots)) {
+        for (const slot of patRpcSlots) {
+          mergedMap.set(slot.id, {
+            id: slot.id,
+            slp_id: slpId,
+            patient_id: patientId,
+            scheduled_start: slot.scheduled_start,
+            scheduled_end: slot.scheduled_end,
+            duration: 30,
+            status: slot.status,
+            requested_by: "slp"
+          });
+        }
+      } else {
+        const { data: patSessions } = await (supabase.from("live_sessions") as any)
+          .select("id, slp_id, patient_id, scheduled_start, scheduled_end, duration, status, requested_by")
+          .eq("patient_id", patientId)
+          .in("status", ["pending", "confirmed"])
+          .lt("scheduled_start", endISO)
+          .gt("scheduled_end", startISO);
+
+        for (const s of patSessions || []) {
+          mergedMap.set(s.id, s);
+        }
+      }
+    } catch (err) {
+      console.warn("Error fetching patient busy slots:", err);
+    }
+  }
+
+  return Array.from(mergedMap.values());
+}
+
+/**
+ * Send a live-session notification linked via notifications.live_session_id (NOT session_id,
+ * which references practice sessions(id)). Never silently ignores insertion errors.
+ */
+export async function sendLiveSessionNotification(params: {
+  recipientUserId: string;
+  liveSessionId: string;
+  type:
+    | "live_session_request"
+    | "live_session_accepted"
+    | "live_session_rejected"
+    | "live_session_cancelled"
+    | "live_session_status";
+  title: string;
+  message: string;
+}): Promise<{ ok: boolean; error?: string }> {
+  const { recipientUserId, liveSessionId, type, title, message } = params;
+
+  if (!recipientUserId || !recipientUserId.trim()) {
+    const errMsg = "Missing recipient user ID for live session notification.";
+    console.error("[LiveSessionNotification]", errMsg, params);
+    return { ok: false, error: errMsg };
+  }
+
+  try {
+    const { error } = await (supabase.from("notifications") as any).insert({
+      user_id: recipientUserId,
+      session_id: null,
+      live_session_id: liveSessionId,
+      type,
+      title,
+      message,
+      is_read: false
+    });
+
+    if (error) {
+      console.error("[LiveSessionNotification] Insert failed:", error.message, error);
+      return { ok: false, error: error.message || "Notification delivery failed." };
+    }
+
+    return { ok: true };
+  } catch (err: any) {
+    console.error("[LiveSessionNotification] Unexpected exception:", err);
+    return { ok: false, error: err?.message || "Notification delivery failed." };
+  }
+}
+
+/**
+ * Perform authoritative backend availability & conflict check before creating or confirming
  */
 export async function checkForSessionConflict(
   slpId: string,
   patientId: string,
   startISO: string,
-  endISO: string
+  endISO: string,
+  excludeSessionId?: string
 ): Promise<string | null> {
   const start = new Date(startISO);
   const end = new Date(endISO);
+  if (isNaN(start.getTime()) || isNaN(end.getTime()) || end <= start) {
+    return "Invalid session start or end time.";
+  }
+
   const startIsoStr = start.toISOString();
   const endIsoStr = end.toISOString();
 
-  // 1. Verify not in past and satisfies minimum 10-minute lead time
-  const now = new Date();
-  // 45-second grace window to absorb form filling, network and clock skew latency
-  const minLeadTimeMs = (10 * 60 - 45) * 1000;
-  if (start.getTime() < now.getTime() + minLeadTimeMs) {
-    if (start.getTime() <= now.getTime()) {
-      return "The requested session start time is in the past. Please select a future time.";
+  // 1. Verify not in past and satisfies minimum 10-minute lead time (only for new bookings)
+  if (!excludeSessionId) {
+    const now = new Date();
+    // 45-second grace window to absorb form filling, network and clock skew latency
+    const minLeadTimeMs = (10 * 60 - 45) * 1000;
+    if (start.getTime() < now.getTime() + minLeadTimeMs) {
+      if (start.getTime() <= now.getTime()) {
+        return "The requested session start time is in the past. Please select a future time.";
+      }
+      return "The requested session start time must be at least 10 minutes in the future.";
     }
-    return "The requested session start time must be at least 10 minutes in the future.";
-  }
 
-  // 2. Authoritative Working Hours Check against slp_availability in database
-  const dayOfWeek = start.getDay();
-  const { data: availData, error: availErr } = await (supabase.from(
-    "slp_availability"
-  ) as any)
-    .select("*")
-    .eq("slp_id", slpId)
-    .eq("day_of_week", dayOfWeek)
-    .eq("is_available", true);
+    // 2. Authoritative Working Hours Check against slp_availability in database
+    const dayOfWeek = start.getDay();
+    const { data: availData, error: availErr } = await (supabase.from(
+      "slp_availability"
+    ) as any)
+      .select("*")
+      .eq("slp_id", slpId)
+      .eq("day_of_week", dayOfWeek)
+      .eq("is_available", true);
 
-  if (availErr) {
-    return "Failed to verify clinician working hours.";
-  }
+    if (availErr) {
+      return "Failed to verify clinician working hours.";
+    }
 
-  if (!availData || availData.length === 0) {
-    return `The clinician has no available working hours listed on ${DAY_NAMES[dayOfWeek]}s.`;
-  }
+    if (!availData || availData.length === 0) {
+      return `The clinician has no available working hours listed on ${DAY_NAMES[dayOfWeek]}s.`;
+    }
 
-  const year = start.getFullYear();
-  const month = start.getMonth();
-  const day = start.getDate();
+    const year = start.getFullYear();
+    const month = start.getMonth();
+    const day = start.getDate();
 
-  let isWithinWorkingHours = false;
-  let availTimesFormatted = "";
+    let isWithinWorkingHours = false;
+    let availTimesFormatted = "";
 
-  for (const avail of availData) {
-    if (!avail.start_time || !avail.end_time) continue;
-    const [sH, sM] = avail.start_time.split(":").map(Number);
-    const [eH, eM] = avail.end_time.split(":").map(Number);
+    for (const avail of availData) {
+      if (!avail.start_time || !avail.end_time) continue;
+      const [sH, sM] = avail.start_time.split(":").map(Number);
+      const [eH, eM] = avail.end_time.split(":").map(Number);
 
-    const winStart = new Date(year, month, day, sH, sM, 0, 0);
-    const winEnd = new Date(year, month, day, eH, eM, 0, 0);
+      const winStart = new Date(year, month, day, sH, sM, 0, 0);
+      const winEnd = new Date(year, month, day, eH, eM, 0, 0);
 
-    const s12 = formatTime24to12(avail.start_time);
-    const e12 = formatTime24to12(avail.end_time);
-    availTimesFormatted = availTimesFormatted ? `${availTimesFormatted}, ${s12} – ${e12}` : `${s12} – ${e12}`;
+      const s12 = formatTime24to12(avail.start_time);
+      const e12 = formatTime24to12(avail.end_time);
+      availTimesFormatted = availTimesFormatted ? `${availTimesFormatted}, ${s12} – ${e12}` : `${s12} – ${e12}`;
 
-    if (start.getTime() >= winStart.getTime() && end.getTime() <= winEnd.getTime()) {
-      isWithinWorkingHours = true;
-      break;
+      if (start.getTime() >= winStart.getTime() && end.getTime() <= winEnd.getTime()) {
+        isWithinWorkingHours = true;
+        break;
+      }
+    }
+
+    if (!isWithinWorkingHours) {
+      return `The requested time falls outside clinician working hours for ${DAY_NAMES[dayOfWeek]} (${availTimesFormatted}).`;
     }
   }
 
-  if (!isWithinWorkingHours) {
-    return `The requested time falls outside clinician working hours for ${DAY_NAMES[dayOfWeek]} (${availTimesFormatted}).`;
+  // 3. Authoritative Overlapping Conflict Query for SLP (uses privacy-safe RPC so cross-patient overlaps are caught)
+  const { data: rpcConflicts, error: rpcErr } = await (supabase as any).rpc("get_slp_busy_slots", {
+    p_slp_id: slpId,
+    p_start: startIsoStr,
+    p_end: endIsoStr
+  });
+
+  if (!rpcErr && Array.isArray(rpcConflicts)) {
+    const filteredSlpConflicts = excludeSessionId
+      ? rpcConflicts.filter((s: any) => s.id !== excludeSessionId)
+      : rpcConflicts;
+    if (filteredSlpConflicts.length > 0) {
+      return "The clinician already has another live session scheduled or pending at this time.";
+    }
+  } else {
+    let slpQuery = (supabase.from("live_sessions") as any)
+      .select("id, scheduled_start, scheduled_end, status")
+      .eq("slp_id", slpId)
+      .in("status", ["pending", "confirmed"])
+      .lt("scheduled_start", endIsoStr)
+      .gt("scheduled_end", startIsoStr);
+
+    if (excludeSessionId) {
+      slpQuery = slpQuery.neq("id", excludeSessionId);
+    }
+
+    const { data: slpSessions, error: slpErr } = await slpQuery;
+    if (slpErr) return "Failed to check clinician schedule conflict.";
+    if (slpSessions && slpSessions.length > 0) {
+      return "The clinician already has another live session scheduled or pending at this time.";
+    }
   }
 
-  // 3. Authoritative Overlapping Conflict Query for SLP
-  const { data: slpSessions, error: slpErr } = await (supabase.from("live_sessions") as any)
-    .select("id, scheduled_start, scheduled_end, status")
-    .eq("slp_id", slpId)
-    .in("status", ["pending", "confirmed"])
-    .lt("scheduled_start", endIsoStr)
-    .gt("scheduled_end", startIsoStr);
+  // 4. Authoritative Overlapping Conflict Query for Patient (via privacy-safe RPC with fallback)
+  const { data: patRpcConflicts, error: patRpcErr } = await (supabase as any).rpc(
+    "get_patient_busy_slots",
+    {
+      p_patient_id: patientId,
+      p_start: startIsoStr,
+      p_end: endIsoStr
+    }
+  );
 
-  if (slpErr) return "Failed to check clinician schedule conflict.";
-  if (slpSessions && slpSessions.length > 0) {
-    return "The clinician already has another live session scheduled or pending at this time.";
-  }
+  if (!patRpcErr && Array.isArray(patRpcConflicts)) {
+    const filteredPatConflicts = excludeSessionId
+      ? patRpcConflicts.filter((s: any) => s.id !== excludeSessionId)
+      : patRpcConflicts;
+    if (filteredPatConflicts.length > 0) {
+      return "The patient already has another live session scheduled or pending at this time.";
+    }
+  } else {
+    let patQuery = (supabase.from("live_sessions") as any)
+      .select("id, scheduled_start, scheduled_end, status")
+      .eq("patient_id", patientId)
+      .in("status", ["pending", "confirmed"])
+      .lt("scheduled_start", endIsoStr)
+      .gt("scheduled_end", startIsoStr);
 
-  // 4. Authoritative Overlapping Conflict Query for Patient
-  const { data: patientSessions, error: patErr } = await (supabase.from("live_sessions") as any)
-    .select("id, scheduled_start, scheduled_end, status")
-    .eq("patient_id", patientId)
-    .in("status", ["pending", "confirmed"])
-    .lt("scheduled_start", endIsoStr)
-    .gt("scheduled_end", startIsoStr);
+    if (excludeSessionId) {
+      patQuery = patQuery.neq("id", excludeSessionId);
+    }
 
-  if (patErr) return "Failed to check patient schedule conflict.";
-  if (patientSessions && patientSessions.length > 0) {
-    return "You already have another live session scheduled or pending at this time.";
+    const { data: patientSessions, error: patErr } = await patQuery;
+
+    if (patErr) return "Failed to check patient schedule conflict.";
+    if (patientSessions && patientSessions.length > 0) {
+      return "The patient already has another live session scheduled or pending at this time.";
+    }
   }
 
   return null;

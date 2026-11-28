@@ -5,6 +5,7 @@ import { LiveSession } from "../../types/supabase";
 import { SLPBookSessionModal } from "./SLPBookSessionModal";
 import { SLPAvailabilityManager } from "./SLPAvailabilityManager";
 import { LiveVideoCallModal } from "../live/LiveVideoCallModal";
+import { sendLiveSessionNotification } from "../../lib/liveSessionUtils";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "../ui/Card";
 import { Button } from "../ui/Button";
 import { Badge } from "../ui/Badge";
@@ -85,16 +86,21 @@ export function SLPLiveSessionsSection({ filterPatientId }: SLPLiveSessionsSecti
 
   useEffect(() => {
     fetchSLPSessions();
+  }, [profile?.id, filterPatientId]);
 
-    // Supabase Realtime subscription on live_sessions
+  useEffect(() => {
+    if (!slpId) return;
+
+    // Supabase Realtime subscription on live_sessions scoped to this SLP
     const channel = supabase
-      .channel("slp_live_sessions_realtime")
+      .channel(`slp_live_sessions_section_${slpId}_${Date.now()}`)
       .on(
         "postgres_changes",
         {
           event: "*",
           schema: "public",
-          table: "live_sessions"
+          table: "live_sessions",
+          filter: `slp_id=eq.${slpId}`
         },
         () => {
           fetchSLPSessions();
@@ -105,44 +111,51 @@ export function SLPLiveSessionsSection({ filterPatientId }: SLPLiveSessionsSecti
     return () => {
       supabase.removeChannel(channel);
     };
-  }, [profile?.id, filterPatientId]);
+  }, [slpId]);
 
   // Handle Accept / Reject request from Patient
   const handleUpdateStatus = async (sessionId: string, newStatus: "confirmed" | "rejected" | "cancelled") => {
+    if (!slpId) return;
     try {
+      setError(null);
       const { error: err } = await (supabase.from("live_sessions") as any)
         .update({
           status: newStatus,
           updated_at: new Date().toISOString()
         })
-        .eq("id", sessionId);
+        .eq("id", sessionId)
+        .eq("slp_id", slpId);
 
       if (err) throw err;
 
-      // Send notification to patient
+      // Send notification to patient via live_session_id
       const sessObj = sessions.find((s) => s.id === sessionId);
       if (sessObj?.patient_id) {
         const notifTitle =
           newStatus === "confirmed"
-            ? "Session Request Accepted"
+            ? "Live Session Request Accepted"
             : newStatus === "rejected"
-            ? "Session Request Declined"
-            : "Session Cancelled";
+            ? "Live Session Request Declined"
+            : "Live Session Cancelled";
 
-        await (supabase.from("notifications") as any).insert({
-          user_id: sessObj.patient_id,
-          session_id: sessionId,
-          type: "live_session_status",
+        await sendLiveSessionNotification({
+          recipientUserId: sessObj.patient_id,
+          liveSessionId: sessionId,
+          type:
+            newStatus === "confirmed"
+              ? "live_session_accepted"
+              : newStatus === "rejected"
+              ? "live_session_rejected"
+              : "live_session_cancelled",
           title: notifTitle,
-          message: `Your clinician updated the live session status to ${newStatus}.`,
-          is_read: false
+          message: `Your clinician updated the live session status to ${newStatus}.`
         });
       }
 
       fetchSLPSessions();
     } catch (err: any) {
       console.error("Status update failed:", err);
-      alert(err.message || "Failed to update session status.");
+      setError(err.message || "Failed to update session status.");
     }
   };
 

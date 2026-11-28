@@ -178,6 +178,7 @@ export interface Notification {
   id: string;
   user_id: string;
   session_id: string | null;
+  live_session_id?: string | null;
   type: string;
   title: string;
   message: string;

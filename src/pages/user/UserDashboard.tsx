@@ -1,5 +1,5 @@
-import { useEffect, useState, useMemo, useCallback } from "react";
-import { Link } from "react-router-dom";
+import { useEffect, useState, useMemo } from "react";
+import { Link, useNavigate } from "react-router-dom";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "../../components/ui/Card";
 import { Button } from "../../components/ui/Button";
 import { Avatar } from "../../components/Avatar";
@@ -19,6 +19,7 @@ import {
 import { AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer } from 'recharts';
 import { supabase } from "../../lib/supabase";
 import { useAuth } from "../../contexts/AuthContext";
+import { usePortalSync } from "../../contexts/PortalSyncContext";
 import { Session, Notification } from "../../types/supabase";
 import { formatDuration } from "../../lib/utils";
 import { connectionService } from "../../services/connectionService";
@@ -39,8 +40,13 @@ interface ReviewDetails {
 
 export function UserDashboard() {
   const { profile } = useAuth();
+  const {
+    notifications,
+    unreadNotificationCount,
+    markNotificationRead
+  } = usePortalSync();
+  const navigate = useNavigate();
   const [sessions, setSessions] = useState<Session[]>([]);
-  const [notifications, setNotifications] = useState<Notification[]>([]);
   const [activeSLP, setActiveSLP] = useState<any | null>(null);
   const [pendingRequestsCount, setPendingRequestsCount] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -50,24 +56,6 @@ export function UserDashboard() {
   const [activeModalNotification, setActiveModalNotification] = useState<Notification | null>(null);
   const [reviewDetails, setReviewDetails] = useState<ReviewDetails | null>(null);
   const [loadingReviewDetails, setLoadingReviewDetails] = useState(false);
-
-  const fetchNotifications = useCallback(async () => {
-    if (!profile?.id) return;
-    try {
-      const { data, error: notifErr } = await (supabase
-        .from('notifications') as any)
-        .select('*')
-        .eq('user_id', profile.id)
-        .order('created_at', { ascending: false })
-        .limit(30);
-
-      if (!notifErr && data) {
-        setNotifications(data as Notification[]);
-      }
-    } catch (err) {
-      console.warn("Failed to fetch notifications:", err);
-    }
-  }, [profile?.id]);
 
   useEffect(() => {
     let isMounted = true;
@@ -117,61 +105,42 @@ export function UserDashboard() {
 
     if (profile?.id) {
       fetchSessions();
-      fetchNotifications();
-
-      // Supabase Realtime channel for live notifications
-      const channel = supabase
-        .channel(`patient_notifs_${profile.id}`)
-        .on(
-          'postgres_changes',
-          {
-            event: '*',
-            schema: 'public',
-            table: 'notifications',
-            filter: `user_id=eq.${profile.id}`
-          },
-          () => {
-            fetchNotifications();
-          }
-        )
-        .subscribe();
-
-      // Polling fallback every 15 seconds
-      const pollInterval = setInterval(() => {
-        fetchNotifications();
-      }, 15000);
-
-      return () => {
-        isMounted = false;
-        supabase.removeChannel(channel);
-        clearInterval(pollInterval);
-      };
     }
 
     return () => {
       isMounted = false;
     };
-  }, [profile?.id, fetchNotifications]);
+  }, [profile?.id]);
 
   const handleOpenReview = async (notif: Notification) => {
+    // 1. Mark notification as read via shared PortalSyncContext (syncs Bell + Dashboard + DB)
+    if (!notif.is_read) {
+      await markNotificationRead(notif.id);
+    }
+
+    // Route live session notifications directly to the relevant Live Sessions sub-tab & item
+    if (notif.live_session_id || notif.type?.startsWith('live_session')) {
+      const subtab =
+        notif.type === 'live_session_request'
+          ? 'requests'
+          : notif.type === 'live_session_accepted'
+          ? 'upcoming'
+          : notif.type === 'live_session_rejected' || notif.type === 'live_session_cancelled'
+          ? 'past'
+          : 'requests';
+      const params = new URLSearchParams({
+        tab: 'live',
+        subtab
+      });
+      if (notif.live_session_id) {
+        params.set('liveSessionId', notif.live_session_id);
+      }
+      navigate(`/sessions?${params.toString()}`);
+      return;
+    }
+
     setActiveModalNotification(notif);
     setLoadingReviewDetails(true);
-
-    // 1. Mark notification as read if unread
-    if (!notif.is_read) {
-      try {
-        await (supabase
-          .from('notifications') as any)
-          .update({ is_read: true })
-          .eq('id', notif.id);
-
-        setNotifications(prev =>
-          prev.map(n => n.id === notif.id ? { ...n, is_read: true } : n)
-        );
-      } catch (e) {
-        console.warn("Failed to mark notification as read:", e);
-      }
-    }
 
     // 2. Fetch session, metrics, observations, clinician note
     try {
@@ -456,9 +425,9 @@ export function UserDashboard() {
             <Bell className="w-4 h-4 text-indigo-600 shrink-0" />
             <CardTitle className="text-sm font-semibold text-slate-900">Notifications</CardTitle>
           </div>
-          {notifications.filter(n => !n.is_read).length > 0 ? (
+          {unreadNotificationCount > 0 ? (
             <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold bg-indigo-100 text-indigo-700">
-              {notifications.filter(n => !n.is_read).length} New
+              {unreadNotificationCount} New
             </span>
           ) : (
             <span className="text-xs text-slate-400 font-medium">All caught up</span>
@@ -528,7 +497,11 @@ export function UserDashboard() {
                         onClick={() => handleOpenReview(notif)}
                         className="text-xs h-7 px-2.5 text-indigo-700 border-indigo-200 hover:bg-indigo-50 hover:text-indigo-800 font-medium"
                       >
-                        {notif.type === 'SLP_REVIEW' || notif.session_id ? 'View Review' : 'View Details'}
+                        {notif.live_session_id || notif.type?.startsWith('live_session')
+                          ? 'View Live Session'
+                          : notif.type === 'SLP_REVIEW' || notif.session_id
+                          ? 'View Review'
+                          : 'View Details'}
                       </Button>
                     </div>
                   </div>

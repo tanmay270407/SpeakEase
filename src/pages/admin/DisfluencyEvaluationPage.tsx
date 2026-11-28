@@ -17,6 +17,7 @@ import {
   ChevronRight
 } from "lucide-react";
 import { Button } from "../../components/ui/Button";
+import { useAuth } from "../../contexts/AuthContext";
 import {
   DatasetInfo,
   EvaluationReport,
@@ -24,6 +25,7 @@ import {
 } from "../../types/evaluation";
 
 export function DisfluencyEvaluationPage() {
+  const { session } = useAuth();
   const [datasetInfo, setDatasetInfo] = useState<DatasetInfo>(DISFLUENCY_SPEECH_METADATA);
   const [report, setReport] = useState<EvaluationReport | null>(null);
   const [loading, setLoading] = useState(false);
@@ -31,9 +33,19 @@ export function DisfluencyEvaluationPage() {
   const [sampleLimit, setSampleLimit] = useState(3);
   const [error, setError] = useState<string | null>(null);
 
+  const getAuthHeaders = (extra?: Record<string, string>): Record<string, string> => {
+    const headers: Record<string, string> = { ...(extra || {}) };
+    if (session?.access_token) {
+      headers["Authorization"] = `Bearer ${session.access_token}`;
+    }
+    return headers;
+  };
+
   const fetchDatasetInfo = async () => {
     try {
-      const res = await fetch("/api/dev/eval/dataset-info");
+      const res = await fetch("/api/dev/eval/dataset-info", {
+        headers: getAuthHeaders(),
+      });
       if (res.ok) {
         const json = await res.json();
         if (json.dataset) setDatasetInfo(json.dataset);
@@ -47,7 +59,9 @@ export function DisfluencyEvaluationPage() {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch("/api/dev/eval/latest-report");
+      const res = await fetch("/api/dev/eval/latest-report", {
+        headers: getAuthHeaders(),
+      });
       if (res.ok) {
         const json = await res.json();
         if (json.report) {
@@ -69,7 +83,7 @@ export function DisfluencyEvaluationPage() {
     try {
       const res = await fetch("/api/dev/eval/run", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ limit: sampleLimit }),
       });
       if (res.ok) {
@@ -88,9 +102,10 @@ export function DisfluencyEvaluationPage() {
   };
 
   useEffect(() => {
+    if (!session?.access_token) return;
     fetchDatasetInfo();
     fetchLatestReport();
-  }, []);
+  }, [session?.access_token]);
 
   return (
     <div className="min-h-screen bg-slate-50 py-8 px-4 sm:px-6 lg:px-8">

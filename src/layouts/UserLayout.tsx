@@ -18,8 +18,10 @@ import { useState, useEffect } from "react";
 import { cn } from "../lib/utils";
 import { Button } from "../components/ui/Button";
 import { useAuth } from "../contexts/AuthContext";
+import { PortalSyncProvider, usePortalSync } from "../contexts/PortalSyncContext";
 import { DemoRoleSwitcher } from "../components/DemoRoleSwitcher";
 import { UserProfileMenu } from "../components/UserProfileMenu";
+import { PatientNotificationBell } from "../components/patient/PatientNotificationBell";
 import { Avatar } from "../components/Avatar";
 
 const patientNavItems = [
@@ -35,8 +37,17 @@ const patientNavItems = [
 ];
 
 export function UserLayout() {
+  return (
+    <PortalSyncProvider role="patient">
+      <UserLayoutContent />
+    </PortalSyncProvider>
+  );
+}
+
+function UserLayoutContent() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const { profile, signOut } = useAuth();
+  const { pendingIncomingRequestCount } = usePortalSync();
   const navigate = useNavigate();
   const location = useLocation();
 
@@ -86,7 +97,12 @@ export function UserLayout() {
               {({ isActive }) => (
                 <>
                   <item.icon className={cn("h-4 w-4 shrink-0 transition-colors", isActive ? "text-indigo-600" : "text-slate-400 group-hover:text-slate-600")} />
-                  <span className="truncate">{item.name}</span>
+                  <span className="truncate flex-1">{item.name}</span>
+                  {item.to === "/sessions" && pendingIncomingRequestCount > 0 && (
+                    <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-500 text-white shrink-0">
+                      {pendingIncomingRequestCount > 9 ? "9+" : pendingIncomingRequestCount}
+                    </span>
+                  )}
                 </>
               )}
             </NavLink>
@@ -171,7 +187,12 @@ export function UserLayout() {
                   {({ isActive }) => (
                     <>
                       <item.icon className={cn("h-4 w-4 shrink-0 transition-colors", isActive ? "text-indigo-600" : "text-slate-400 group-hover:text-slate-600")} />
-                      <span className="truncate">{item.name}</span>
+                      <span className="truncate flex-1">{item.name}</span>
+                      {item.to === "/sessions" && pendingIncomingRequestCount > 0 && (
+                        <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-500 text-white shrink-0">
+                          {pendingIncomingRequestCount > 9 ? "9+" : pendingIncomingRequestCount}
+                        </span>
+                      )}
                     </>
                   )}
                 </NavLink>
@@ -225,8 +246,9 @@ export function UserLayout() {
             Patient Portal
           </div>
 
-          {/* Top-Right Circular Profile Avatar */}
-          <div className="flex items-center gap-4">
+          {/* Top-Right Notification Bell & Circular Profile Avatar */}
+          <div className="flex items-center gap-3">
+            <PatientNotificationBell />
             <UserProfileMenu />
           </div>
         </header>

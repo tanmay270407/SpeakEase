@@ -206,13 +206,18 @@ export async function analyzeAudioWithPythonMLService(params: {
   if (externalUrl && externalUrl.trim().length > 0) {
     try {
       const endpoint = `${externalUrl.replace(/\/$/, "")}/analyze-audio`;
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+      };
+      if (params.authToken) {
+        headers["Authorization"] = `Bearer ${params.authToken}`;
+      }
+      if (process.env.ML_SERVICE_SECRET?.trim()) {
+        headers["X-Service-Token"] = process.env.ML_SERVICE_SECRET.trim();
+      }
       const res = await fetch(endpoint, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: params.authToken ? `Bearer ${params.authToken}` : "Bearer internal-service",
-          "X-Service-Token": process.env.ML_SERVICE_SECRET || "speakease-internal-ml",
-        },
+        headers,
         body: JSON.stringify(payload),
         signal: AbortSignal.timeout(15000),
       });

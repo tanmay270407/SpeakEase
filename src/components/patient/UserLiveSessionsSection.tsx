@@ -1,11 +1,17 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { supabase } from "../../lib/supabase";
 import { useAuth } from "../../contexts/AuthContext";
+import { usePortalSync } from "../../contexts/PortalSyncContext";
 import { LiveSession } from "../../types/supabase";
 import { PatientBookSessionModal } from "./PatientBookSessionModal";
 import { LiveVideoCallModal } from "../live/LiveVideoCallModal";
 import { RateSLPModal } from "../slp/RateSLPModal";
 import { reviewService } from "../../services/reviewService";
+import {
+  sendLiveSessionNotification,
+  verifyActivePatientAssignment,
+  checkForSessionConflict
+} from "../../lib/liveSessionUtils";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "../ui/Card";
 import { Button } from "../ui/Button";
 import { Badge } from "../ui/Badge";
@@ -16,24 +22,47 @@ import {
   Video,
   CheckCircle2,
   AlertCircle,
-  User,
   Check,
   X,
+  XCircle,
   RefreshCw,
   Plus,
-  Send,
   History,
   Inbox,
   Ban,
   Star,
+  Bell
 } from "lucide-react";
 
-export function UserLiveSessionsSection() {
+interface UserLiveSessionsSectionProps {
+  initialSubTab?: "upcoming" | "requests" | "past";
+  highlightSessionId?: string | null;
+  onIncomingCountChange?: (incomingSlpCount: number) => void;
+}
+
+export function UserLiveSessionsSection({
+  initialSubTab,
+  highlightSessionId,
+  onIncomingCountChange
+}: UserLiveSessionsSectionProps) {
   const { profile } = useAuth();
+  const { notifyIncomingRequestResolved, refreshPendingIncomingRequests } = usePortalSync();
+  const onIncomingCountChangeRef = useRef(onIncomingCountChange);
+  onIncomingCountChangeRef.current = onIncomingCountChange;
+
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<"upcoming" | "requests" | "past">("upcoming");
+  const [activeTab, setActiveTab] = useState<"upcoming" | "requests" | "past">(
+    initialSubTab || "upcoming"
+  );
+  const userSelectedTabRef = useRef(Boolean(initialSubTab));
   const [sessions, setSessions] = useState<LiveSession[]>([]);
+  const [busySessionId, setBusySessionId] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{
+    type: "success" | "error" | "info";
+    message: string;
+  } | null>(null);
+  const [realtimeAlert, setRealtimeAlert] = useState<string | null>(null);
+  const [realtimeNonce, setRealtimeNonce] = useState(0);
 
   // Modal state
   const [isBookModalOpen, setIsBookModalOpen] = useState(false);
@@ -42,100 +71,308 @@ export function UserLiveSessionsSection() {
   const [rateModalSession, setRateModalSession] = useState<LiveSession | null>(null);
   const [reviewedSessionIds, setReviewedSessionIds] = useState<Record<string, boolean>>({});
 
-  const fetchUserLiveSessions = async () => {
-    if (!profile?.id) return;
-    try {
-      setLoading(true);
-      setError(null);
-
-      const { data, error: fetchErr } = await (supabase.from("live_sessions") as any)
-        .select(`
-          *,
-          slp:slp_id ( id, full_name, email, profile_image, professional_title, specialization )
-        `)
-        .eq("patient_id", profile.id)
-        .order("scheduled_start", { ascending: true });
-
-      if (fetchErr) throw fetchErr;
-
-      setSessions(data || []);
-    } catch (err: any) {
-      console.error("Error fetching user live sessions:", err);
-      setError(err.message || "Failed to load appointments.");
-    } finally {
-      setLoading(false);
-    }
-  };
-
+  // Sync sub-tab when deep-linked from a notification
   useEffect(() => {
+    if (initialSubTab) {
+      setActiveTab(initialSubTab);
+      userSelectedTabRef.current = true;
+    }
+  }, [initialSubTab, highlightSessionId]);
+
+  const fetchUserLiveSessions = useCallback(
+    async (options?: { silent?: boolean }) => {
+      if (!profile?.id) return;
+      try {
+        if (!options?.silent) {
+          setLoading(true);
+        }
+
+        const { data, error: fetchErr } = await (supabase.from("live_sessions") as any)
+          .select(`
+            *,
+            slp:slp_id ( id, user_id, full_name, email, profile_image, professional_title, specialization )
+          `)
+          .eq("patient_id", profile.id)
+          .order("scheduled_start", { ascending: true });
+
+        if (fetchErr) throw fetchErr;
+
+        const loaded: LiveSession[] = (data || []).map((s: any) => ({
+          ...s,
+          slp: Array.isArray(s.slp) ? s.slp[0] : s.slp
+        }));
+
+        setSessions(loaded);
+
+        const incomingSlpCount = loaded.filter(
+          (s) => s.status === "pending" && s.requested_by === "slp"
+        ).length;
+
+        if (onIncomingCountChangeRef.current) {
+          onIncomingCountChangeRef.current(incomingSlpCount);
+        }
+
+        // Auto-open Requests tab on initial load if clinician requests await patient response
+        if (!userSelectedTabRef.current && incomingSlpCount > 0) {
+          setActiveTab("requests");
+        }
+      } catch (err: any) {
+        console.error("Error fetching user live sessions:", err);
+        setFeedback({
+          type: "error",
+          message: err.message || "Failed to load appointments."
+        });
+      } finally {
+        if (!options?.silent) {
+          setLoading(false);
+        }
+      }
+    },
+    [profile?.id]
+  );
+
+  // Initial load + Realtime subscription with reconnect & polling fallback
+  useEffect(() => {
+    if (!profile?.id) return;
+    let isActive = true;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
     fetchUserLiveSessions();
 
-    // Subscribe to realtime live_sessions changes for patient
     const channel = supabase
-      .channel("user_live_sessions_realtime")
+      .channel(`user_live_sessions_realtime_${profile.id}_${Date.now()}`)
       .on(
         "postgres_changes",
         {
-          event: "*",
+          event: "INSERT",
           schema: "public",
           table: "live_sessions",
-          filter: `patient_id=eq.${profile?.id}`
+          filter: `patient_id=eq.${profile.id}`
         },
-        () => {
-          fetchUserLiveSessions();
+        (payload: any) => {
+          if (!isActive) return;
+          const inserted = payload?.new;
+          if (inserted?.requested_by === "slp" && inserted?.status === "pending") {
+            setRealtimeAlert(
+              "Your clinician sent a new live session request. Review and accept or reject in Requests."
+            );
+          }
+          fetchUserLiveSessions({ silent: true });
         }
       )
-      .subscribe();
+      .on(
+        "postgres_changes",
+        {
+          event: "UPDATE",
+          schema: "public",
+          table: "live_sessions",
+          filter: `patient_id=eq.${profile.id}`
+        },
+        (payload: any) => {
+          if (!isActive) return;
+          const updated = payload?.new;
+          const previous = payload?.old;
+          if (
+            updated?.requested_by === "patient" &&
+            previous?.status === "pending" &&
+            updated?.status === "confirmed"
+          ) {
+            setRealtimeAlert(
+              "Your clinician accepted your live session request! It is now in Upcoming."
+            );
+          } else if (
+            updated?.requested_by === "patient" &&
+            previous?.status === "pending" &&
+            updated?.status === "rejected"
+          ) {
+            setRealtimeAlert(
+              "Your clinician declined your live session request. The time slot is now available to rebook."
+            );
+          }
+          fetchUserLiveSessions({ silent: true });
+        }
+      )
+      .on(
+        "postgres_changes",
+        {
+          event: "DELETE",
+          schema: "public",
+          table: "live_sessions",
+          filter: `patient_id=eq.${profile.id}`
+        },
+        () => {
+          if (isActive) fetchUserLiveSessions({ silent: true });
+        }
+      )
+      .subscribe((status) => {
+        if (!isActive) return;
+        if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
+          if (reconnectTimer) clearTimeout(reconnectTimer);
+          reconnectTimer = setTimeout(() => {
+            if (isActive) setRealtimeNonce((n) => n + 1);
+          }, 4000);
+        }
+      });
+
+    const pollInterval = setInterval(() => {
+      if (isActive) fetchUserLiveSessions({ silent: true });
+    }, 20000);
 
     return () => {
+      isActive = false;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      clearInterval(pollInterval);
       supabase.removeChannel(channel);
     };
-  }, [profile?.id]);
+  }, [profile?.id, realtimeNonce, fetchUserLiveSessions]);
 
-  // Handle Accept / Decline session request from clinician
-  const handleUpdateStatus = async (sessionId: string, newStatus: "confirmed" | "rejected" | "cancelled") => {
+  // Handle Accept / Reject session request from clinician or Cancel own session
+  const handleUpdateStatus = async (
+    session: LiveSession,
+    newStatus: "confirmed" | "rejected" | "cancelled"
+  ) => {
+    if (!profile?.id || busySessionId) return;
+
+    // Enforce two-way ownership rules on client (also enforced in PostgreSQL RLS + trigger)
+    if (newStatus === "confirmed" || newStatus === "rejected") {
+      if (session.status !== "pending" || session.requested_by !== "slp") {
+        setFeedback({
+          type: "error",
+          message: "Only pending clinician-initiated requests can be accepted or rejected."
+        });
+        return;
+      }
+    }
+
     try {
-      const { error: err } = await (supabase.from("live_sessions") as any)
+      setBusySessionId(session.id);
+      setFeedback(null);
+
+      // Verify active assignment & no overlapping conflict before accepting
+      if (newStatus === "confirmed") {
+        const isActive = await verifyActivePatientAssignment(session.slp_id, profile.id);
+        if (!isActive) {
+          throw new Error(
+            "Cannot accept session: You no longer have an active care connection with this clinician."
+          );
+        }
+
+        const conflictMsg = await checkForSessionConflict(
+          session.slp_id,
+          profile.id,
+          session.scheduled_start,
+          session.scheduled_end,
+          session.id
+        );
+        if (conflictMsg) {
+          throw new Error(conflictMsg);
+        }
+      }
+
+      let updateQuery = (supabase.from("live_sessions") as any)
         .update({
           status: newStatus,
           updated_at: new Date().toISOString()
         })
-        .eq("id", sessionId);
+        .eq("id", session.id)
+        .eq("patient_id", profile.id);
+
+      if (newStatus === "confirmed" || newStatus === "rejected") {
+        updateQuery = updateQuery.eq("status", "pending");
+      }
+
+      const { data: updatedRow, error: err } = await updateQuery
+        .select("id, status")
+        .maybeSingle();
 
       if (err) throw err;
+      if (!updatedRow) {
+        throw new Error(
+          "This session request could not be updated because it was already processed or cancelled."
+        );
+      }
 
-      // Send notification to clinician
-      const sessObj = sessions.find((s) => s.id === sessionId);
-      if (sessObj?.slp_id) {
+      // Immediately sync sidebar & Sessions tab badges in the same tab
+      if (newStatus === "confirmed" || newStatus === "rejected") {
+        notifyIncomingRequestResolved();
+      } else {
+        void refreshPendingIncomingRequests();
+      }
+
+      // Resolve SLP auth user ID and send notification linked via live_session_id
+      let slpAuthUserId: string | null = (session as any).slp?.user_id || null;
+      if (!slpAuthUserId && session.slp_id) {
         const { data: slpRec } = await (supabase.from("slps") as any)
           .select("user_id")
-          .eq("id", sessObj.slp_id)
-          .single();
+          .eq("id", session.slp_id)
+          .maybeSingle();
+        slpAuthUserId = slpRec?.user_id || null;
+      }
 
-        if (slpRec?.user_id) {
-          const notifTitle =
+      const dateStr = new Date(session.scheduled_start).toLocaleDateString("en-US", {
+        weekday: "short",
+        month: "short",
+        day: "numeric"
+      });
+      const timeStr = new Date(session.scheduled_start).toLocaleTimeString("en-US", {
+        hour: "numeric",
+        minute: "2-digit"
+      });
+
+      if (slpAuthUserId) {
+        const notifTitle =
+          newStatus === "confirmed"
+            ? "Live Session Request Accepted"
+            : newStatus === "rejected"
+            ? "Live Session Request Declined"
+            : "Live Session Cancelled";
+
+        const notifMessage =
+          newStatus === "confirmed"
+            ? `${profile?.full_name || "Patient"} accepted your live session request for ${dateStr} at ${timeStr}.`
+            : newStatus === "rejected"
+            ? `${profile?.full_name || "Patient"} declined your live session request for ${dateStr} at ${timeStr}. The time slot has been released.`
+            : `${profile?.full_name || "Patient"} cancelled the live session for ${dateStr} at ${timeStr}.`;
+
+        const notifRes = await sendLiveSessionNotification({
+          recipientUserId: slpAuthUserId,
+          liveSessionId: session.id,
+          type:
             newStatus === "confirmed"
-              ? "Patient Confirmed Session"
+              ? "live_session_accepted"
               : newStatus === "rejected"
-              ? "Patient Declined Session"
-              : "Session Cancelled";
+              ? "live_session_rejected"
+              : "live_session_cancelled",
+          title: notifTitle,
+          message: notifMessage
+        });
 
-          await (supabase.from("notifications") as any).insert({
-            user_id: slpRec.user_id,
-            session_id: sessionId,
-            type: "live_session_status",
-            title: notifTitle,
-            message: `${profile?.full_name || "Patient"} ${newStatus} the live session request.`,
-            is_read: false
-          });
+        if (!notifRes.ok) {
+          console.error("Session updated, but SLP notification failed:", notifRes.error);
         }
       }
 
       setCancelModalSession(null);
-      fetchUserLiveSessions();
+      setRealtimeAlert(null);
+      setFeedback({
+        type: newStatus === "cancelled" ? "info" : "success",
+        message:
+          newStatus === "confirmed"
+            ? `Accepted live session with ${(session as any).slp?.full_name || "your clinician"} for ${dateStr} at ${timeStr}.`
+            : newStatus === "rejected"
+            ? `Declined live session request for ${dateStr} at ${timeStr}. The time slot has been released.`
+            : "Live session cancelled and your clinician has been notified."
+      });
+
+      await fetchUserLiveSessions({ silent: true });
     } catch (err: any) {
       console.error("Status update error:", err);
-      alert(err.message || "Failed to update appointment status.");
+      setFeedback({
+        type: "error",
+        message: err.message || "Failed to update appointment status."
+      });
+    } finally {
+      setBusySessionId(null);
     }
   };
 
@@ -143,15 +380,27 @@ export function UserLiveSessionsSection() {
     (s) => s.status === "confirmed" && new Date(s.scheduled_end) > new Date()
   );
 
-  const pendingRequests = sessions.filter((s) => s.status === "pending");
-
-  const pastSessions = sessions.filter(
-    (s) =>
-      s.status === "completed" ||
-      s.status === "cancelled" ||
-      s.status === "rejected" ||
-      (s.status === "confirmed" && new Date(s.scheduled_end) <= new Date())
+  // Prioritize incoming SLP-initiated requests ahead of patient's outgoing requests
+  const incomingSlpRequests = sessions.filter(
+    (s) => s.status === "pending" && s.requested_by === "slp"
   );
+  const outgoingPatientRequests = sessions.filter(
+    (s) => s.status === "pending" && s.requested_by === "patient"
+  );
+  const pendingRequests = [...incomingSlpRequests, ...outgoingPatientRequests];
+
+  const pastSessions = sessions
+    .filter(
+      (s) =>
+        s.status === "completed" ||
+        s.status === "cancelled" ||
+        s.status === "rejected" ||
+        (s.status === "confirmed" && new Date(s.scheduled_end) <= new Date())
+    )
+    .sort(
+      (a, b) =>
+        new Date(b.scheduled_start).getTime() - new Date(a.scheduled_start).getTime()
+    );
 
   useEffect(() => {
     async function checkPastReviews() {
@@ -194,7 +443,11 @@ export function UserLiveSessionsSection() {
         if (session.requested_by === "patient") {
           return <Badge className="bg-amber-100 text-amber-800 border-amber-200">Requested by you</Badge>;
         }
-        return <Badge className="bg-indigo-100 text-indigo-800 border-indigo-200">Requested by SLP</Badge>;
+        return (
+          <Badge className="bg-indigo-100 text-indigo-800 border-indigo-200">
+            SLP Request · Action Required
+          </Badge>
+        );
       case "completed":
         return <Badge className="bg-indigo-100 text-indigo-800 border-indigo-200">Completed</Badge>;
       case "rejected":
@@ -213,7 +466,10 @@ export function UserLiveSessionsSection() {
         {/* Navigation Tabs */}
         <div className="flex items-center gap-2 p-1 bg-slate-100 rounded-xl border border-slate-200/80">
           <button
-            onClick={() => setActiveTab("upcoming")}
+            onClick={() => {
+              userSelectedTabRef.current = true;
+              setActiveTab("upcoming");
+            }}
             className={`px-4 py-2 text-xs font-semibold rounded-lg transition-all cursor-pointer ${
               activeTab === "upcoming"
                 ? "bg-white text-indigo-600 shadow-xs"
@@ -227,7 +483,10 @@ export function UserLiveSessionsSection() {
           </button>
 
           <button
-            onClick={() => setActiveTab("requests")}
+            onClick={() => {
+              userSelectedTabRef.current = true;
+              setActiveTab("requests");
+            }}
             className={`px-4 py-2 text-xs font-semibold rounded-lg transition-all cursor-pointer relative ${
               activeTab === "requests"
                 ? "bg-white text-indigo-600 shadow-xs"
@@ -237,14 +496,19 @@ export function UserLiveSessionsSection() {
             <span className="flex items-center gap-1.5">
               <Inbox className="h-3.5 w-3.5" />
               Requests ({pendingRequests.length})
-              {pendingRequests.filter((s) => s.requested_by === "slp").length > 0 && (
-                <span className="h-2 w-2 rounded-full bg-indigo-600 animate-pulse" />
+              {incomingSlpRequests.length > 0 && (
+                <span className="px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-amber-500 text-white">
+                  {incomingSlpRequests.length}
+                </span>
               )}
             </span>
           </button>
 
           <button
-            onClick={() => setActiveTab("past")}
+            onClick={() => {
+              userSelectedTabRef.current = true;
+              setActiveTab("past");
+            }}
             className={`px-4 py-2 text-xs font-semibold rounded-lg transition-all cursor-pointer ${
               activeTab === "past"
                 ? "bg-white text-indigo-600 shadow-xs"
@@ -269,10 +533,89 @@ export function UserLiveSessionsSection() {
         </Button>
       </div>
 
-      {error && (
-        <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-red-700 text-sm flex items-center gap-2">
-          <AlertCircle className="h-4 w-4 shrink-0" />
-          <span>{error}</span>
+      {/* Live Realtime Arrival Banner */}
+      {realtimeAlert && (
+        <div className="p-3.5 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-900 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
+          <div className="flex items-center gap-2.5">
+            <Bell className="h-4 w-4 text-indigo-600 shrink-0" />
+            <span className="font-semibold">{realtimeAlert}</span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {activeTab !== "requests" && incomingSlpRequests.length > 0 && (
+              <Button
+                size="sm"
+                onClick={() => {
+                  userSelectedTabRef.current = true;
+                  setActiveTab("requests");
+                  setRealtimeAlert(null);
+                }}
+                className="bg-indigo-600 hover:bg-indigo-700 text-white text-xs h-7 px-3"
+              >
+                Review Request
+              </Button>
+            )}
+            <button
+              type="button"
+              onClick={() => setRealtimeAlert(null)}
+              className="p-1 text-indigo-500 hover:text-indigo-700 rounded cursor-pointer"
+              aria-label="Dismiss notification"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Prominent Incoming SLP Requests Callout when viewing another tab */}
+      {incomingSlpRequests.length > 0 && activeTab !== "requests" && (
+        <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <AlertCircle className="h-4 w-4 text-amber-600 shrink-0" />
+            <span>
+              You have <strong>{incomingSlpRequests.length}</strong> live session{" "}
+              {incomingSlpRequests.length === 1 ? "request" : "requests"} from your clinician awaiting your response.
+            </span>
+          </div>
+          <Button
+            size="sm"
+            onClick={() => {
+              userSelectedTabRef.current = true;
+              setActiveTab("requests");
+            }}
+            className="bg-amber-600 hover:bg-amber-700 text-white text-xs h-7 px-3 shrink-0 cursor-pointer"
+          >
+            View Requests ({incomingSlpRequests.length})
+          </Button>
+        </div>
+      )}
+
+      {/* Action Feedback Banner */}
+      {feedback && (
+        <div
+          className={`p-3.5 rounded-xl border text-xs flex items-center justify-between gap-3 ${
+            feedback.type === "error"
+              ? "bg-red-50 border-red-200 text-red-700"
+              : feedback.type === "success"
+              ? "bg-emerald-50 border-emerald-200 text-emerald-800"
+              : "bg-slate-50 border-slate-200 text-slate-700"
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            {feedback.type === "error" ? (
+              <AlertCircle className="h-4 w-4 shrink-0 text-red-600" />
+            ) : (
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+            )}
+            <span className="font-medium">{feedback.message}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setFeedback(null)}
+            className="p-1 opacity-70 hover:opacity-100 cursor-pointer"
+            aria-label="Dismiss message"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
 
@@ -293,7 +636,7 @@ export function UserLiveSessionsSection() {
               <Button
                 variant="ghost"
                 size="sm"
-                onClick={fetchUserLiveSessions}
+                onClick={() => fetchUserLiveSessions()}
                 className="text-slate-500 hover:text-slate-800"
               >
                 <RefreshCw className="h-3.5 w-3.5" />
@@ -325,60 +668,68 @@ export function UserLiveSessionsSection() {
               </div>
             ) : (
               <div className="divide-y divide-slate-100">
-                {upcomingConfirmedSessions.map((session) => (
-                  <div
-                    key={session.id}
-                    className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 hover:bg-slate-50/80 transition-colors"
-                  >
-                    <div className="flex items-center gap-3.5 min-w-0">
-                      <Avatar
-                        src={(session as any).slp?.profile_image || (session as any).slp?.avatar_url}
-                        name={(session as any).slp?.full_name || "Clinician"}
-                        size="md"
-                      />
-                      <div className="min-w-0 space-y-1">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <span className="font-semibold text-slate-900 text-sm">
-                            {(session as any).slp?.full_name || "Speech Clinician"}
-                          </span>
-                          {getStatusBadge(session)}
-                          <span className="text-xs text-slate-500 font-medium">
-                            ({session.duration} mins)
-                          </span>
+                {upcomingConfirmedSessions.map((session) => {
+                  const isHighlighted = highlightSessionId === session.id;
+                  return (
+                    <div
+                      key={session.id}
+                      className={`p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition-colors ${
+                        isHighlighted
+                          ? "bg-indigo-50/50 ring-2 ring-inset ring-indigo-400"
+                          : "hover:bg-slate-50/80"
+                      }`}
+                    >
+                      <div className="flex items-center gap-3.5 min-w-0">
+                        <Avatar
+                          src={(session as any).slp?.profile_image || (session as any).slp?.avatar_url}
+                          name={(session as any).slp?.full_name || "Clinician"}
+                          size="md"
+                        />
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-semibold text-slate-900 text-sm">
+                              {(session as any).slp?.full_name || "Speech Clinician"}
+                            </span>
+                            {getStatusBadge(session)}
+                            <span className="text-xs text-slate-500 font-medium">
+                              ({session.duration} mins)
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2 text-xs text-indigo-700 font-semibold">
+                            <Calendar className="h-3.5 w-3.5 text-indigo-500 shrink-0" />
+                            <span>{formatDateTimeStr(session.scheduled_start)}</span>
+                          </div>
+                          {session.purpose && (
+                            <p className="text-xs text-slate-500 truncate">
+                              Purpose: {session.purpose}
+                            </p>
+                          )}
                         </div>
-                        <div className="flex items-center gap-2 text-xs text-indigo-700 font-semibold">
-                          <Calendar className="h-3.5 w-3.5 text-indigo-500 shrink-0" />
-                          <span>{formatDateTimeStr(session.scheduled_start)}</span>
-                        </div>
-                        {session.purpose && (
-                          <p className="text-xs text-slate-500 truncate">
-                            Purpose: {session.purpose}
-                          </p>
-                        )}
+                      </div>
+
+                      {/* Actions */}
+                      <div className="flex items-center gap-2 shrink-0">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={busySessionId === session.id}
+                          onClick={() => setCancelModalSession(session)}
+                          className="text-slate-500 hover:text-rose-600 text-xs h-8 px-2.5 cursor-pointer"
+                        >
+                          Cancel
+                        </Button>
+                        <Button
+                          size="sm"
+                          onClick={() => setSelectedCallSession(session)}
+                          className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs h-8 px-3.5 shadow-xs cursor-pointer"
+                        >
+                          <Video className="h-3.5 w-3.5 mr-1.5" />
+                          Join Video Call
+                        </Button>
                       </div>
                     </div>
-
-                    {/* Actions */}
-                    <div className="flex items-center gap-2 shrink-0">
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() => setCancelModalSession(session)}
-                        className="text-slate-500 hover:text-rose-600 text-xs h-8 px-2.5"
-                      >
-                        Cancel
-                      </Button>
-                      <Button
-                        size="sm"
-                        onClick={() => setSelectedCallSession(session)}
-                        className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs h-8 px-3.5 shadow-xs"
-                      >
-                        <Video className="h-3.5 w-3.5 mr-1.5" />
-                        Join Video Call
-                      </Button>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </CardContent>
@@ -396,13 +747,13 @@ export function UserLiveSessionsSection() {
                   Pending Session Requests
                 </CardTitle>
                 <CardDescription className="text-xs text-slate-500 mt-0.5">
-                  Live session invitations sent by you or your Speech Language Pathologist
+                  Live session invitations sent by your Speech-Language Pathologist or requested by you
                 </CardDescription>
               </div>
               <Button
                 variant="ghost"
                 size="sm"
-                onClick={fetchUserLiveSessions}
+                onClick={() => fetchUserLiveSessions()}
                 className="text-slate-500 hover:text-slate-800"
               >
                 <RefreshCw className="h-3.5 w-3.5" />
@@ -427,79 +778,111 @@ export function UserLiveSessionsSection() {
               </div>
             ) : (
               <div className="divide-y divide-slate-100">
-                {pendingRequests.map((session) => (
-                  <div
-                    key={session.id}
-                    className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 hover:bg-slate-50/80 transition-colors"
-                  >
-                    <div className="flex items-center gap-3.5 min-w-0">
-                      <Avatar
-                        src={(session as any).slp?.profile_image || (session as any).slp?.avatar_url}
-                        name={(session as any).slp?.full_name || "Clinician"}
-                        size="md"
-                      />
-                      <div className="min-w-0 space-y-1">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <span className="font-semibold text-slate-900 text-sm">
-                            {(session as any).slp?.full_name || "Speech Clinician"}
-                          </span>
-                          {getStatusBadge(session)}
-                          <span className="text-xs text-slate-500 font-medium">
-                            ({session.duration} mins)
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-2 text-xs text-indigo-700 font-semibold">
-                          <Calendar className="h-3.5 w-3.5 text-indigo-500 shrink-0" />
-                          <span>{formatDateTimeStr(session.scheduled_start)}</span>
-                        </div>
-                        {session.purpose && (
-                          <p className="text-xs text-slate-600 italic truncate">
-                            "{session.purpose}"
-                          </p>
-                        )}
-                        <p className="text-[11px] text-slate-400 font-medium">
-                          {session.requested_by === "patient"
-                            ? "Requested by you · Awaiting SLP confirmation"
-                            : "Requested by clinician · Needs your response"}
-                        </p>
-                      </div>
-                    </div>
+                {pendingRequests.map((session) => {
+                  const isSlpRequest = session.requested_by === "slp";
+                  const isHighlighted = highlightSessionId === session.id;
+                  const isBusy = busySessionId === session.id;
+                  const endTimeStr = new Date(session.scheduled_end).toLocaleTimeString("en-US", {
+                    hour: "numeric",
+                    minute: "2-digit"
+                  });
 
-                    {/* Actions */}
-                    <div className="flex items-center gap-2 shrink-0">
-                      {session.requested_by === "slp" ? (
-                        <>
-                          <Button
-                            size="sm"
-                            onClick={() => handleUpdateStatus(session.id, "confirmed")}
-                            className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs h-8 px-3"
-                          >
-                            <Check className="h-3.5 w-3.5 mr-1" />
-                            Accept Request
-                          </Button>
+                  return (
+                    <div
+                      key={session.id}
+                      className={`p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition-colors ${
+                        isHighlighted
+                          ? "bg-indigo-50/50 ring-2 ring-inset ring-indigo-400"
+                          : isSlpRequest
+                          ? "bg-amber-50/20 hover:bg-amber-50/40"
+                          : "hover:bg-slate-50/80"
+                      }`}
+                    >
+                      <div className="flex items-center gap-3.5 min-w-0">
+                        <Avatar
+                          src={(session as any).slp?.profile_image || (session as any).slp?.avatar_url}
+                          name={(session as any).slp?.full_name || "Clinician"}
+                          size="md"
+                        />
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-semibold text-slate-900 text-sm">
+                              {(session as any).slp?.full_name || "Speech Clinician"}
+                            </span>
+                            {getStatusBadge(session)}
+                            <span className="text-xs text-slate-500 font-medium">
+                              ({session.duration} mins)
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-3 text-xs text-indigo-700 font-semibold flex-wrap">
+                            <span className="flex items-center gap-1.5">
+                              <Calendar className="h-3.5 w-3.5 text-indigo-500 shrink-0" />
+                              {formatDateTimeStr(session.scheduled_start)}
+                            </span>
+                            <span className="flex items-center gap-1 text-slate-500 font-medium">
+                              <Clock className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                              Ends {endTimeStr}
+                            </span>
+                          </div>
+                          {session.purpose && (
+                            <p className="text-xs text-slate-600 italic truncate">
+                              Purpose: "{session.purpose}"
+                            </p>
+                          )}
+                          <p className="text-[11px] text-slate-400 font-medium">
+                            {session.requested_by === "patient"
+                              ? "Requested by you · Awaiting SLP confirmation"
+                              : "Requested by your clinician · Please accept or reject"}
+                          </p>
+                        </div>
+                      </div>
+
+                      {/* Actions: Patient can ONLY Accept/Reject SLP-initiated requests */}
+                      <div className="flex items-center gap-2 shrink-0">
+                        {isSlpRequest ? (
+                          <>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={isBusy}
+                              onClick={() => handleUpdateStatus(session, "rejected")}
+                              className="text-rose-700 border-rose-200 hover:bg-rose-50 hover:text-rose-800 text-xs h-8 px-3 font-semibold cursor-pointer"
+                            >
+                              <XCircle className="h-3.5 w-3.5 mr-1.5" />
+                              Reject
+                            </Button>
+                            <Button
+                              size="sm"
+                              disabled={isBusy}
+                              onClick={() => handleUpdateStatus(session, "confirmed")}
+                              className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs h-8 px-3.5 font-semibold cursor-pointer shadow-2xs"
+                            >
+                              {isBusy ? (
+                                <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-white border-t-transparent" />
+                              ) : (
+                                <>
+                                  <Check className="h-3.5 w-3.5 mr-1.5" />
+                                  Accept Request
+                                </>
+                              )}
+                            </Button>
+                          </>
+                        ) : (
                           <Button
                             size="sm"
                             variant="outline"
-                            onClick={() => handleUpdateStatus(session.id, "rejected")}
-                            className="text-rose-600 border-rose-200 hover:bg-rose-50 text-xs h-8 px-2.5"
+                            disabled={isBusy}
+                            onClick={() => setCancelModalSession(session)}
+                            className="text-rose-600 border-rose-200 hover:bg-rose-50 text-xs h-8 px-3 cursor-pointer"
                           >
-                            <X className="h-3.5 w-3.5" />
+                            <Ban className="h-3.5 w-3.5 mr-1" />
+                            Cancel Request
                           </Button>
-                        </>
-                      ) : (
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          onClick={() => setCancelModalSession(session)}
-                          className="text-rose-600 border-rose-200 hover:bg-rose-50 text-xs h-8 px-3"
-                        >
-                          <Ban className="h-3.5 w-3.5 mr-1" />
-                          Cancel Request
-                        </Button>
-                      )}
+                        )}
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </CardContent>
@@ -520,9 +903,15 @@ export function UserLiveSessionsSection() {
                 {pastSessions.map((session) => {
                   const isCompleted = session.status === "completed";
                   const isReviewed = reviewedSessionIds[session.id];
+                  const isHighlighted = highlightSessionId === session.id;
 
                   return (
-                    <div key={session.id} className="p-4 flex items-center justify-between gap-4">
+                    <div
+                      key={session.id}
+                      className={`p-4 flex items-center justify-between gap-4 ${
+                        isHighlighted ? "bg-indigo-50/50 ring-2 ring-inset ring-indigo-400" : ""
+                      }`}
+                    >
                       <div className="flex items-center gap-3">
                         <Avatar
                           src={(session as any).slp?.profile_image || (session as any).slp?.avatar_url}
@@ -588,7 +977,10 @@ export function UserLiveSessionsSection() {
       <PatientBookSessionModal
         isOpen={isBookModalOpen}
         onClose={() => setIsBookModalOpen(false)}
-        onSuccess={fetchUserLiveSessions}
+        onSuccess={() => {
+          void refreshPendingIncomingRequests();
+          fetchUserLiveSessions({ silent: true });
+        }}
       />
 
       {/* Cancellation Modal */}
@@ -603,16 +995,18 @@ export function UserLiveSessionsSection() {
               <Button
                 variant="outline"
                 size="sm"
+                disabled={busySessionId === cancelModalSession.id}
                 onClick={() => setCancelModalSession(null)}
               >
                 Keep Session
               </Button>
               <Button
                 size="sm"
-                onClick={() => handleUpdateStatus(cancelModalSession.id, "cancelled")}
+                disabled={busySessionId === cancelModalSession.id}
+                onClick={() => handleUpdateStatus(cancelModalSession, "cancelled")}
                 className="bg-red-600 hover:bg-red-700 text-white text-xs"
               >
-                Confirm Cancellation
+                {busySessionId === cancelModalSession.id ? "Cancelling..." : "Confirm Cancellation"}
               </Button>
             </div>
           </div>
@@ -626,7 +1020,7 @@ export function UserLiveSessionsSection() {
           session={selectedCallSession}
           onClose={() => {
             setSelectedCallSession(null);
-            fetchUserLiveSessions();
+            fetchUserLiveSessions({ silent: true });
           }}
           userRole="patient"
         />
@@ -636,3 +1030,4 @@ export function UserLiveSessionsSection() {
 }
 
 export default UserLiveSessionsSection;
+

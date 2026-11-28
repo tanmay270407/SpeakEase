@@ -4,7 +4,8 @@ import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "../..
 import { Badge } from "../../components/ui/Badge";
 import { supabase } from "../../lib/supabase";
 import { useAuth } from "../../contexts/AuthContext";
-import { Users, FileText, Activity, Clock, ChevronRight, Search, UserPlus, Inbox, Sparkles, ArrowRight } from "lucide-react";
+import { usePortalSync } from "../../contexts/PortalSyncContext";
+import { Users, FileText, Activity, Clock, ChevronRight, Search, UserPlus, Inbox, Sparkles, ArrowRight, Video } from "lucide-react";
 import { formatDuration } from "../../lib/utils";
 import { getExerciseDetailsById } from "../../data/exerciseDetailsData";
 import { Avatar } from "../../components/Avatar";
@@ -18,6 +19,7 @@ import {
 
 export function SLPDashboard() {
   const { profile } = useAuth();
+  const { pendingIncomingRequestCount } = usePortalSync();
   const [loading, setLoading] = useState(true);
   
   const [slpId, setSlpId] = useState<string | null>(null);
@@ -54,9 +56,9 @@ export function SLPDashboard() {
         const patientIds = Array.from(new Set((assignments || []).map((a: any) => a.patient_id)));
         setPatientCount(patientIds.length);
 
-        // 3. Check pending received requests
+        // 3. Check pending received connection requests
         const { count: reqCount } = await (supabase.from('connection_requests') as any)
-          .select('id', { count: 'exact' })
+          .select('id', { count: 'exact', head: true })
           .eq('receiver_id', profile.id)
           .eq('status', 'pending');
         setPendingRequestsCount(reqCount || 0);
@@ -193,7 +195,7 @@ export function SLPDashboard() {
 
     // Setup realtime subscription for live synchronization
     const channel = supabase
-      .channel('slp_dashboard_changes')
+      .channel(`slp_dashboard_changes_${profile?.id || 'anon'}`)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'sessions' }, () => {
         loadDashboard();
       })
@@ -260,6 +262,32 @@ export function SLPDashboard() {
           </Link>
         </div>
       </div>
+
+      {pendingIncomingRequestCount > 0 && (
+        <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
+          <div className="flex items-center gap-3">
+            <div className="p-2 rounded-lg bg-amber-100 text-amber-700 shrink-0">
+              <Video className="w-4 h-4" />
+            </div>
+            <div>
+              <p className="text-sm font-bold text-amber-950">
+                {pendingIncomingRequestCount} Pending Live Session{" "}
+                {pendingIncomingRequestCount === 1 ? "Request" : "Requests"}
+              </p>
+              <p className="text-xs text-amber-800">
+                A patient has requested a live session. Review and accept or decline in Live Sessions.
+              </p>
+            </div>
+          </div>
+          <Link
+            to="/slp/sessions?tab=live_sessions&subtab=requests"
+            className="inline-flex items-center justify-center gap-1.5 text-xs px-3.5 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg font-semibold shadow-2xs transition-colors shrink-0"
+          >
+            Review Pending Requests
+            <ArrowRight className="w-3.5 h-3.5" />
+          </Link>
+        </div>
+      )}
 
       <div className="grid gap-6 sm:grid-cols-2 md:grid-cols-4">
         <Card className="bg-white border-slate-200 shadow-sm">

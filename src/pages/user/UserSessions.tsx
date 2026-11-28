@@ -1,11 +1,12 @@
-import { useEffect, useState, useMemo } from "react";
-import { Link } from "react-router-dom";
+import { useEffect, useState } from "react";
+import { Link, useSearchParams } from "react-router-dom";
 import { Card, CardContent } from "../../components/ui/Card";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
 import { ListSkeleton } from "../../components/ui/Skeleton";
 import { supabase } from "../../lib/supabase";
 import { useAuth } from "../../contexts/AuthContext";
+import { usePortalSync } from "../../contexts/PortalSyncContext";
 import { AlertCircle, Clock, ChevronRight, PlayCircle, Video, History, ChevronLeft } from "lucide-react";
 import { formatDuration } from "../../lib/utils";
 import { calculatePracticeLevel } from "../../lib/practiceLevel";
@@ -14,7 +15,15 @@ import { UserLiveSessionsSection } from "../../components/patient/UserLiveSessio
 
 export function UserSessions() {
   const { profile } = useAuth();
-  const [activeTab, setActiveTab] = useState<"live" | "recorded">("live");
+  const { pendingIncomingRequestCount } = usePortalSync();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const tabParam = searchParams.get("tab");
+  const subtabParam = searchParams.get("subtab");
+  const highlightLiveSessionId = searchParams.get("liveSessionId");
+
+  const [activeTab, setActiveTab] = useState<"live" | "recorded">(
+    tabParam === "recorded" ? "recorded" : "live"
+  );
   const [sessions, setSessions] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -22,6 +31,19 @@ export function UserSessions() {
   // Pagination state
   const [currentPage, setCurrentPage] = useState(1);
   const pageSize = 10;
+
+  useEffect(() => {
+    if (tabParam === "live" || highlightLiveSessionId || subtabParam) {
+      setActiveTab("live");
+    } else if (tabParam === "recorded") {
+      setActiveTab("recorded");
+    }
+  }, [tabParam, subtabParam, highlightLiveSessionId]);
+
+  const initialSubTab =
+    subtabParam === "upcoming" || subtabParam === "requests" || subtabParam === "past"
+      ? subtabParam
+      : undefined;
 
   useEffect(() => {
     async function loadSessions() {
@@ -120,7 +142,10 @@ export function UserSessions() {
         {/* Navigation Tabs */}
         <div className="flex items-center gap-2 p-1 bg-slate-100 rounded-xl border border-slate-200 shrink-0">
           <button
-            onClick={() => setActiveTab("recorded")}
+            onClick={() => {
+              setActiveTab("recorded");
+              setSearchParams({ tab: "recorded" });
+            }}
             className={`px-4 py-2 text-xs font-semibold rounded-lg transition-all cursor-pointer ${
               activeTab === "recorded"
                 ? "bg-white text-indigo-600 shadow-xs"
@@ -134,7 +159,10 @@ export function UserSessions() {
           </button>
 
           <button
-            onClick={() => setActiveTab("live")}
+            onClick={() => {
+              setActiveTab("live");
+              setSearchParams({ tab: "live" });
+            }}
             className={`px-4 py-2 text-xs font-semibold rounded-lg transition-all cursor-pointer ${
               activeTab === "live"
                 ? "bg-white text-indigo-600 shadow-xs"
@@ -144,13 +172,21 @@ export function UserSessions() {
             <span className="flex items-center gap-1.5">
               <Video className="h-3.5 w-3.5" />
               Live Appointments
+              {pendingIncomingRequestCount > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-500 text-white">
+                  {pendingIncomingRequestCount}
+                </span>
+              )}
             </span>
           </button>
         </div>
       </div>
 
       {activeTab === "live" ? (
-        <UserLiveSessionsSection />
+        <UserLiveSessionsSection
+          initialSubTab={initialSubTab}
+          highlightSessionId={highlightLiveSessionId}
+        />
       ) : (
         /* Recorded Practice History */
         loading ? (

@@ -1,31 +1,33 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { supabase } from "../../lib/supabase";
 import { useAuth } from "../../contexts/AuthContext";
 import { SLPAvailability, LiveSession } from "../../types/supabase";
 import {
-  generateAvailableSlots,
+  generateDaySlotsWithAvailability,
   verifyActivePatientAssignment,
   checkForSessionConflict,
   createCustomTimeSlot,
   validateCustomTimeSlot,
   calculateDynamicDefaultCustomStartTime,
   getLocalDateString,
+  generateUniqueMeetingId,
+  fetchBusySessionsForDate,
+  sendLiveSessionNotification,
   TimeSlot,
+  SlotWithAvailability,
   DAY_NAMES
 } from "../../lib/liveSessionUtils";
 import { Button } from "../ui/Button";
-import { Badge } from "../ui/Badge";
 import { Avatar } from "../Avatar";
 import {
   Calendar as CalendarIcon,
   Clock,
-  User,
   X,
   AlertCircle,
   CheckCircle2,
   Send,
-  Sparkles,
-  Info
+  Info,
+  ArrowLeft
 } from "lucide-react";
 
 interface PatientOption {
@@ -33,6 +35,7 @@ interface PatientOption {
   full_name: string;
   email: string;
   avatar_url?: string;
+  connected_at?: string;
 }
 
 interface SLPBookSessionModalProps {
@@ -51,7 +54,10 @@ export function SLPBookSessionModal({
   const { profile } = useAuth();
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const isSubmittingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
+  const [warning, setWarning] = useState<string | null>(null);
+  const [showConfirmation, setShowConfirmation] = useState(false);
 
   // Clinician & Assigned Patients state
   const [slpInfo, setSlpInfo] = useState<{ id: string; full_name: string } | null>(null);
@@ -68,7 +74,7 @@ export function SLPBookSessionModal({
   // Availability & Slots state
   const [availabilities, setAvailabilities] = useState<SLPAvailability[]>([]);
   const [existingSessions, setExistingSessions] = useState<LiveSession[]>([]);
-  const [availableSlots, setAvailableSlots] = useState<TimeSlot[]>([]);
+  const [daySlots, setDaySlots] = useState<SlotWithAvailability[]>([]);
   const [selectedSlot, setSelectedSlot] = useState<TimeSlot | null>(null);
 
   // Custom Time Mode state
@@ -78,22 +84,30 @@ export function SLPBookSessionModal({
   });
   const [customValidationError, setCustomValidationError] = useState<string | null>(null);
 
+  const availableSlotCount = daySlots.filter((s) => s.isAvailable).length;
+  const busySlotCount = daySlots.filter((s) => !s.isAvailable).length;
+
   // Handler to enter custom time mode with dynamically calculated +10m default
   const handleSelectCustomTimeMode = () => {
     setTimeSelectionMode("custom");
+    setShowConfirmation(false);
     const dynamicStart = calculateDynamicDefaultCustomStartTime();
     setCustomStartTime(dynamicStart.time24Str);
 
     const todayLocal = getLocalDateString();
-    // If default crosses midnight, or current selectedDate is today/past, advance date to next day
     if (selectedDate < dynamicStart.dateStr || (selectedDate <= todayLocal && dynamicStart.didCrossMidnight)) {
       setSelectedDate(dynamicStart.dateStr);
     }
   };
 
-  // Reset/align date when modal is opened if previous date was in the past
+  // Reset confirmation/warning/past date when modal opens or closes
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      setShowConfirmation(false);
+      setWarning(null);
+      setError(null);
+      return;
+    }
     const dynamicStart = calculateDynamicDefaultCustomStartTime();
     const todayLocal = getLocalDateString();
     if (!selectedDate || selectedDate < todayLocal) {
@@ -109,6 +123,8 @@ export function SLPBookSessionModal({
       try {
         setLoading(true);
         setError(null);
+        setWarning(null);
+        setShowConfirmation(false);
 
         // 1. Get current SLP record
         const { data: slpData, error: slpErr } = await (supabase.from("slps") as any)
@@ -128,6 +144,7 @@ export function SLPBookSessionModal({
           .select(`
             patient_id,
             status,
+            assigned_at,
             profiles:patient_id ( id, full_name, email, avatar_url )
           `)
           .eq("slp_id", slpData.id)
@@ -135,10 +152,20 @@ export function SLPBookSessionModal({
 
         if (assignErr) throw assignErr;
 
-        const patientList: PatientOption[] = (assignments || [])
-          .map((a: any) => a.profiles)
-          .filter(Boolean);
-
+        const patientMap = new Map<string, PatientOption>();
+        for (const a of assignments || []) {
+          const prof = Array.isArray(a.profiles) ? a.profiles[0] : a.profiles;
+          if (prof?.id && !patientMap.has(prof.id)) {
+            patientMap.set(prof.id, {
+              id: prof.id,
+              full_name: prof.full_name || prof.email || "Assigned Patient",
+              email: prof.email || "",
+              avatar_url: prof.avatar_url,
+              connected_at: a.assigned_at
+            });
+          }
+        }
+        const patientList = Array.from(patientMap.values());
         setAssignedPatients(patientList);
 
         if (preselectedPatientId && patientList.some((p) => p.id === preselectedPatientId)) {
@@ -169,32 +196,20 @@ export function SLPBookSessionModal({
     initData();
   }, [isOpen, profile?.id, preselectedPatientId]);
 
-  // Load existing sessions for selected date to compute conflicts
+  // Load existing sessions for selected date to compute conflicts (using local day bounds)
   useEffect(() => {
     if (!isOpen || !slpInfo?.id || !selectedDate) return;
 
+    let cancelled = false;
     async function loadDateSessions() {
       try {
-        const startOfDay = `${selectedDate}T00:00:00.000Z`;
-        const endOfDay = `${selectedDate}T23:59:59.999Z`;
-
-        let query = (supabase.from("live_sessions") as any)
-          .select("*")
-          .gte("scheduled_start", startOfDay)
-          .lte("scheduled_end", endOfDay);
-
-        if (selectedPatientId && selectedPatientId.trim() !== "") {
-          query = query.or(`slp_id.eq.${slpInfo.id},patient_id.eq.${selectedPatientId}`);
-        } else {
-          query = query.eq("slp_id", slpInfo.id);
-        }
-
-        const { data, error: sessErr } = await query;
-
-        if (sessErr) {
-          console.error("Error fetching sessions for date:", sessErr);
-        } else {
-          setExistingSessions(data || []);
+        const busySessions = await fetchBusySessionsForDate(
+          slpInfo.id,
+          selectedPatientId || null,
+          selectedDate
+        );
+        if (!cancelled) {
+          setExistingSessions(busySessions);
         }
       } catch (err) {
         console.error("Error checking date sessions:", err);
@@ -202,24 +217,27 @@ export function SLPBookSessionModal({
     }
 
     loadDateSessions();
+    return () => {
+      cancelled = true;
+    };
   }, [isOpen, slpInfo?.id, selectedDate, selectedPatientId]);
 
-  // Recalculate available slots whenever date, duration, availability or existing sessions change
+  // Recalculate available & busy slots whenever date, duration, availability, or existing sessions change
   useEffect(() => {
     if (!selectedDate || availabilities.length === 0) {
-      setAvailableSlots([]);
+      setDaySlots([]);
       if (timeSelectionMode === "slots") setSelectedSlot(null);
       return;
     }
 
-    const slots = generateAvailableSlots(
+    const slots = generateDaySlotsWithAvailability(
       selectedDate,
       duration,
       availabilities,
       existingSessions
     );
 
-    setAvailableSlots(slots);
+    setDaySlots(slots);
     if (timeSelectionMode === "slots") setSelectedSlot(null);
   }, [selectedDate, duration, availabilities, existingSessions, timeSelectionMode]);
 
@@ -256,26 +274,59 @@ export function SLPBookSessionModal({
     }
   }, [timeSelectionMode, customStartTime, selectedDate, duration, availabilities, existingSessions]);
 
+  const handleReviewBeforeSend = () => {
+    setError(null);
+    if (!selectedPatientId) {
+      setError("Please select a connected patient.");
+      return;
+    }
+    if (![30, 45, 60].includes(duration)) {
+      setError("Please select a valid session duration (30, 45, or 60 minutes).");
+      return;
+    }
+    if (timeSelectionMode === "custom" && customValidationError) {
+      setError(customValidationError);
+      return;
+    }
+    if (!selectedSlot || !selectedSlot.startISO || !selectedSlot.endISO) {
+      setError("Please select an available time slot or valid custom time.");
+      return;
+    }
+    setShowConfirmation(true);
+  };
+
   const handleSendBookingRequest = async () => {
+    if (isSubmittingRef.current || submitting) return;
     if (!slpInfo?.id) return;
     if (!selectedPatientId) {
-      setError("Please select a patient.");
+      setError("Please select a connected patient.");
+      setShowConfirmation(false);
+      return;
+    }
+
+    if (![30, 45, 60].includes(duration)) {
+      setError("Please select a valid session duration (30, 45, or 60 minutes).");
+      setShowConfirmation(false);
       return;
     }
 
     if (timeSelectionMode === "custom" && customValidationError) {
       setError(customValidationError);
+      setShowConfirmation(false);
       return;
     }
 
     if (!selectedSlot) {
       setError("Please select an available time slot or valid custom time.");
+      setShowConfirmation(false);
       return;
     }
 
+    isSubmittingRef.current = true;
     try {
       setSubmitting(true);
       setError(null);
+      setWarning(null);
 
       // Step 1: Verify active patient assignment relationship
       const isActiveAssignment = await verifyActivePatientAssignment(
@@ -284,10 +335,10 @@ export function SLPBookSessionModal({
       );
 
       if (!isActiveAssignment) {
-        throw new Error("Cannot book session: Patient is not actively assigned to you.");
+        throw new Error("Cannot book session: Patient is not actively connected to you.");
       }
 
-      // Step 2: Double check for overlapping session conflict
+      // Step 2: Authoritative overlapping session conflict check
       const conflictMsg = await checkForSessionConflict(
         slpInfo.id,
         selectedPatientId,
@@ -299,8 +350,8 @@ export function SLPBookSessionModal({
         throw new Error(conflictMsg);
       }
 
-      // Step 3: Insert into live_sessions with status 'pending'
-      const meetingId = `speakease-live-${Math.random().toString(36).substring(2, 10)}`;
+      // Step 3: Insert into live_sessions with status 'pending' and requested_by 'slp'
+      const meetingId = generateUniqueMeetingId();
 
       const { data: newSession, error: insertErr } = await (supabase.from(
         "live_sessions"
@@ -323,8 +374,7 @@ export function SLPBookSessionModal({
         throw new Error(insertErr?.message || "Failed to create live session booking.");
       }
 
-      // Step 4: Insert notification for the patient using existing notifications architecture
-      const selectedPatient = assignedPatients.find((p) => p.id === selectedPatientId);
+      // Step 4: Insert notification for the patient linked via live_session_id
       const formattedDateStr = new Date(selectedSlot.startISO).toLocaleDateString("en-US", {
         weekday: "short",
         month: "short",
@@ -333,21 +383,38 @@ export function SLPBookSessionModal({
 
       const notifMessage = `${slpInfo.full_name} requested a ${duration}-min live session for ${formattedDateStr} at ${selectedSlot.startTimeStr}.`;
 
-      await (supabase.from("notifications") as any).insert({
-        user_id: selectedPatientId,
-        session_id: newSession.id,
+      const notifRes = await sendLiveSessionNotification({
+        recipientUserId: selectedPatientId,
+        liveSessionId: newSession.id,
         type: "live_session_request",
-        title: "Live Session Request",
-        message: notifMessage,
-        is_read: false
+        title: "New Live Session Request",
+        message: notifMessage
       });
 
+      setPurpose("");
+      setSelectedSlot(null);
+      setShowConfirmation(false);
       if (onSuccess) onSuccess();
-      onClose();
+
+      if (!notifRes.ok) {
+        // Booking is already saved in live_sessions and visible via Realtime; do not retry booking insert
+        console.error("SLP booking created, but patient notification failed:", notifRes.error);
+        setWarning(
+          "Your booking request was saved and sent to the patient's Pending Requests, though the alert notification could not be delivered."
+        );
+        setTimeout(() => {
+          setWarning(null);
+          onClose();
+        }, 2200);
+      } else {
+        onClose();
+      }
     } catch (err: any) {
       console.error("Booking failed:", err);
+      setShowConfirmation(false);
       setError(err.message || "Failed to send booking request.");
     } finally {
+      isSubmittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -357,10 +424,18 @@ export function SLPBookSessionModal({
   const todayStr = getLocalDateString();
   const selectedPatientObj = assignedPatients.find((p) => p.id === selectedPatientId);
 
-  // Day of week display name for selected date
   const selectedDayName = selectedDate
     ? DAY_NAMES[new Date(selectedDate + "T00:00:00").getDay()]
     : "";
+
+  const formattedConfirmDate = selectedDate
+    ? new Date(selectedDate + "T00:00:00").toLocaleDateString("en-US", {
+        weekday: "long",
+        month: "short",
+        day: "numeric",
+        year: "numeric"
+      })
+    : selectedDate;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-xs animate-in fade-in duration-150">
@@ -372,13 +447,20 @@ export function SLPBookSessionModal({
               <CalendarIcon className="h-5 w-5" />
             </div>
             <div>
-              <h2 className="text-lg font-bold text-slate-900">Book Live Session</h2>
-              <p className="text-xs text-slate-500">Schedule an active video appointment with a patient</p>
+              <h2 className="text-lg font-bold text-slate-900">
+                {showConfirmation ? "Confirm Live Session Request" : "Book Session with Patient"}
+              </h2>
+              <p className="text-xs text-slate-500">
+                {showConfirmation
+                  ? "Review the details below before sending this invitation"
+                  : "Send a live video session request to a connected patient"}
+              </p>
             </div>
           </div>
           <button
             onClick={onClose}
-            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 transition-colors"
+            disabled={submitting}
+            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 transition-colors cursor-pointer"
           >
             <X className="h-5 w-5" />
           </button>
@@ -390,6 +472,13 @@ export function SLPBookSessionModal({
             <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-red-700 text-sm flex items-start gap-2.5">
               <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-red-600" />
               <span>{error}</span>
+            </div>
+          )}
+
+          {warning && (
+            <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-sm flex items-start gap-2.5">
+              <Info className="h-4 w-4 shrink-0 mt-0.5 text-amber-600" />
+              <span>{warning}</span>
             </div>
           )}
 
@@ -405,33 +494,79 @@ export function SLPBookSessionModal({
                 You can only schedule live sessions with patients who have an active patient-clinician assignment.
               </p>
             </div>
+          ) : showConfirmation && selectedPatientObj && selectedSlot ? (
+            /* Confirmation Review Step */
+            <div className="space-y-4">
+              <div className="p-4 rounded-xl bg-indigo-50/60 border border-indigo-200 space-y-3">
+                <div className="flex items-center gap-3 pb-3 border-b border-indigo-100">
+                  <Avatar
+                    src={selectedPatientObj.avatar_url}
+                    name={selectedPatientObj.full_name}
+                    size="md"
+                  />
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-sm font-bold text-slate-900 truncate">
+                        {selectedPatientObj.full_name}
+                      </span>
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-100 text-emerald-800">
+                        Active Patient
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-500 truncate">{selectedPatientObj.email}</p>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                  <div className="p-2.5 rounded-lg bg-white border border-indigo-100">
+                    <span className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold block">
+                      Date
+                    </span>
+                    <span className="text-sm font-semibold text-slate-900 mt-0.5 block">
+                      {formattedConfirmDate}
+                    </span>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-white border border-indigo-100">
+                    <span className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold block">
+                      Time & Duration
+                    </span>
+                    <span className="text-sm font-semibold text-slate-900 mt-0.5 block">
+                      {selectedSlot.startTimeStr} – {selectedSlot.endTimeStr} ({duration} min)
+                    </span>
+                  </div>
+                </div>
+
+                {purpose.trim() && (
+                  <div className="p-2.5 rounded-lg bg-white border border-indigo-100 text-xs">
+                    <span className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold block">
+                      Purpose / Message
+                    </span>
+                    <p className="text-slate-700 mt-0.5 italic">"{purpose.trim()}"</p>
+                  </div>
+                )}
+              </div>
+
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-600 flex items-start gap-2">
+                <Info className="h-4 w-4 text-indigo-600 shrink-0 mt-0.5" />
+                <span>
+                  This request will be created with status <strong>Pending</strong>. The patient will receive a real-time notification and can accept or decline the session.
+                </span>
+              </div>
+            </div>
           ) : (
             <>
               {/* Patient Selector */}
-              <div className="space-y-1.5">
+              <div className="space-y-2">
                 <label className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                  Patient
+                  Connected Patient
                 </label>
-                {preselectedPatientId && selectedPatientObj ? (
-                  <div className="flex items-center gap-3 p-3 rounded-xl border border-slate-200 bg-slate-50">
-                    <Avatar
-                      src={selectedPatientObj.avatar_url}
-                      name={selectedPatientObj.full_name}
-                      size="sm"
-                    />
-                    <div className="flex flex-col min-w-0">
-                      <span className="text-sm font-semibold text-slate-900 truncate">
-                        {selectedPatientObj.full_name}
-                      </span>
-                      <span className="text-xs text-slate-500 truncate">
-                        {selectedPatientObj.email}
-                      </span>
-                    </div>
-                  </div>
-                ) : (
+                {!preselectedPatientId && (
                   <select
                     value={selectedPatientId}
-                    onChange={(e) => setSelectedPatientId(e.target.value)}
+                    onChange={(e) => {
+                      setSelectedPatientId(e.target.value);
+                      setSelectedSlot(null);
+                    }}
                     className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm font-medium text-slate-900 shadow-2xs focus:border-indigo-500 focus:outline-hidden"
                   >
                     {assignedPatients.map((p) => (
@@ -440,6 +575,34 @@ export function SLPBookSessionModal({
                       </option>
                     ))}
                   </select>
+                )}
+
+                {selectedPatientObj && (
+                  <div className="flex items-center justify-between gap-3 p-3 rounded-xl border border-indigo-100 bg-indigo-50/40">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <Avatar
+                        src={selectedPatientObj.avatar_url}
+                        name={selectedPatientObj.full_name}
+                        size="sm"
+                      />
+                      <div className="flex flex-col min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="text-sm font-semibold text-slate-900 truncate">
+                            {selectedPatientObj.full_name}
+                          </span>
+                          <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-100 text-emerald-800 shrink-0">
+                            Active Connection
+                          </span>
+                        </div>
+                        <span className="text-xs text-slate-500 truncate">
+                          {selectedPatientObj.email}
+                          {selectedPatientObj.connected_at
+                            ? ` · Connected ${new Date(selectedPatientObj.connected_at).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}`
+                            : ""}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
                 )}
               </div>
 
@@ -485,7 +648,7 @@ export function SLPBookSessionModal({
 
               {/* Time Selection Mode Toggle & Options */}
               <div className="space-y-3">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between flex-wrap gap-2">
                   <label className="text-xs font-semibold uppercase tracking-wider text-slate-500">
                     Time Selection
                   </label>
@@ -502,7 +665,7 @@ export function SLPBookSessionModal({
                           : "text-slate-600 hover:text-slate-900"
                       }`}
                     >
-                      Available Slots ({availableSlots.length})
+                      Available Slots ({availableSlotCount})
                     </button>
                     <button
                       type="button"
@@ -519,36 +682,73 @@ export function SLPBookSessionModal({
                 </div>
 
                 {timeSelectionMode === "slots" ? (
-                  /* Standard Available Slots Grid */
+                  /* Standard Available + Busy Slots Grid */
                   availabilities.length === 0 ? (
                     <div className="p-4 rounded-xl bg-slate-50 border border-dashed border-slate-300 text-center text-xs text-slate-500 space-y-1">
                       <p className="font-medium text-slate-700">No availability configured</p>
                       <p>Please configure your weekly working schedule in "My Availability" first.</p>
                     </div>
-                  ) : availableSlots.length === 0 ? (
+                  ) : daySlots.length === 0 ? (
                     <div className="p-4 rounded-xl bg-amber-50/50 border border-amber-200/60 text-center text-xs text-amber-800 space-y-1">
-                      <p className="font-semibold text-amber-900">No available slots on {selectedDayName}</p>
-                      <p>There are no unbooked slots or working hours set for this date.</p>
+                      <p className="font-semibold text-amber-900">No slots on {selectedDayName}</p>
+                      <p>There are no working hours or future slots remaining for this date.</p>
                     </div>
                   ) : (
-                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-48 overflow-y-auto p-1 border rounded-xl border-slate-200 bg-slate-50/50">
-                      {availableSlots.map((slot) => {
-                        const isSelected = selectedSlot?.startISO === slot.startISO;
-                        return (
-                          <button
-                            key={slot.startISO}
-                            type="button"
-                            onClick={() => setSelectedSlot(slot)}
-                            className={`p-2.5 rounded-xl border text-xs font-semibold transition-all cursor-pointer text-center ${
-                              isSelected
-                                ? "bg-indigo-600 text-white border-indigo-600 shadow-xs"
-                                : "bg-white text-slate-800 border-slate-200 hover:border-indigo-300 hover:bg-indigo-50/30"
-                            }`}
-                          >
-                            {slot.startTimeStr} – {slot.endTimeStr}
-                          </button>
-                        );
-                      })}
+                    <div className="space-y-2">
+                      {busySlotCount > 0 && (
+                        <div className="flex items-center justify-between text-[11px] text-slate-500 px-1">
+                          <span>
+                            {availableSlotCount} available · {busySlotCount} unavailable/busy
+                          </span>
+                          <span className="inline-flex items-center gap-1.5">
+                            <span className="h-2 w-2 rounded-full bg-slate-300 inline-block" />
+                            Busy slots cannot be double-booked
+                          </span>
+                        </div>
+                      )}
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-48 overflow-y-auto p-1.5 border rounded-xl border-slate-200 bg-slate-50/50">
+                        {daySlots.map((slot) => {
+                          const isSelected = selectedSlot?.startISO === slot.startISO;
+                          if (!slot.isAvailable) {
+                            return (
+                              <button
+                                key={slot.startISO}
+                                type="button"
+                                disabled
+                                title="This time slot overlaps an existing pending or confirmed session"
+                                className="p-2 rounded-xl border border-slate-200 bg-slate-100/90 text-slate-400 text-xs font-medium text-center cursor-not-allowed flex flex-col items-center justify-center gap-0.5"
+                              >
+                                <span className="line-through">
+                                  {slot.startTimeStr} – {slot.endTimeStr}
+                                </span>
+                                <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                                  {slot.conflictStatus === "pending" ? "Pending" : "Busy"}
+                                </span>
+                              </button>
+                            );
+                          }
+
+                          return (
+                            <button
+                              key={slot.startISO}
+                              type="button"
+                              onClick={() => setSelectedSlot(slot)}
+                              className={`p-2.5 rounded-xl border text-xs font-semibold transition-all cursor-pointer text-center ${
+                                isSelected
+                                  ? "bg-indigo-600 text-white border-indigo-600 shadow-xs"
+                                  : "bg-white text-slate-800 border-slate-200 hover:border-indigo-300 hover:bg-indigo-50/30"
+                              }`}
+                            >
+                              {slot.startTimeStr} – {slot.endTimeStr}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      {availableSlotCount === 0 && (
+                        <p className="text-xs text-amber-700 font-medium px-1">
+                          All working-hour slots on {selectedDayName} are currently busy. Try another date or a shorter duration.
+                        </p>
+                      )}
                     </div>
                   )
                 ) : (
@@ -637,7 +837,7 @@ export function SLPBookSessionModal({
               {/* Purpose / Note */}
               <div className="space-y-1.5">
                 <label className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                  Purpose / Notes <span className="text-slate-400 font-normal">(Optional)</span>
+                  Purpose / Message <span className="text-slate-400 font-normal">(Optional)</span>
                 </label>
                 <input
                   type="text"
@@ -654,28 +854,55 @@ export function SLPBookSessionModal({
 
         {/* Footer */}
         <div className="flex items-center justify-end gap-3 px-6 py-4 border-t border-slate-100 bg-slate-50/50 shrink-0">
-          <Button variant="outline" onClick={onClose} disabled={submitting}>
-            Cancel
-          </Button>
-          <Button
-            onClick={handleSendBookingRequest}
-            disabled={submitting || !selectedSlot || !selectedPatientId}
-            className="bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs cursor-pointer"
-          >
-            {submitting ? (
-              <span className="flex items-center gap-2">
-                <span className="h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent" />
-                Sending Request...
-              </span>
-            ) : (
-              <span className="flex items-center gap-2">
-                <Send className="h-4 w-4" />
-                Send Booking Request
-              </span>
-            )}
-          </Button>
+          {showConfirmation ? (
+            <>
+              <Button
+                variant="outline"
+                onClick={() => setShowConfirmation(false)}
+                disabled={submitting}
+                className="cursor-pointer"
+              >
+                <ArrowLeft className="h-4 w-4 mr-1.5" />
+                Back to Edit
+              </Button>
+              <Button
+                onClick={handleSendBookingRequest}
+                disabled={submitting || !selectedSlot || !selectedPatientId}
+                className="bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs cursor-pointer"
+              >
+                {submitting ? (
+                  <span className="flex items-center gap-2">
+                    <span className="h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent" />
+                    Sending Request...
+                  </span>
+                ) : (
+                  <span className="flex items-center gap-2">
+                    <Send className="h-4 w-4" />
+                    Confirm & Send Request
+                  </span>
+                )}
+              </Button>
+            </>
+          ) : (
+            <>
+              <Button variant="outline" onClick={onClose} disabled={submitting}>
+                Cancel
+              </Button>
+              <Button
+                onClick={handleReviewBeforeSend}
+                disabled={submitting || !selectedSlot || !selectedPatientId}
+                className="bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs cursor-pointer"
+              >
+                <span className="flex items-center gap-2">
+                  <Send className="h-4 w-4" />
+                  Review & Send Request
+                </span>
+              </Button>
+            </>
+          )}
         </div>
       </div>
     </div>
   );
 }
+

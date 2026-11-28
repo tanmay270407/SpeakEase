@@ -32,6 +32,7 @@ or direct CLI pipe (`python3 app.py --cli-stdin`) when Node.js invokes it locall
 
 import argparse
 import base64
+import hmac
 import json
 import math
 import os
@@ -867,12 +868,12 @@ try:
         authorization: Optional[str] = Header(default=None),
         x_service_token: Optional[str] = Header(default=None),
     ) -> JSONResponse:
-        if not authorization and not x_service_token:
-            raise HTTPException(status_code=401, detail="Unauthorized: Missing Bearer token or X-Service-Token")
-
         expected_secret = os.getenv("ML_SERVICE_SECRET")
-        if expected_secret and x_service_token and x_service_token != expected_secret and not authorization:
-            raise HTTPException(status_code=401, detail="Unauthorized: Invalid X-Service-Token")
+        if expected_secret:
+            if not x_service_token or not hmac.compare_digest(x_service_token, expected_secret):
+                raise HTTPException(status_code=401, detail="Unauthorized: Invalid or missing X-Service-Token")
+        elif not authorization and not x_service_token:
+            raise HTTPException(status_code=401, detail="Unauthorized: Missing Bearer token or X-Service-Token")
 
         content_type = (request.headers.get("content-type") or "").lower()
         if "multipart/form-data" in content_type:
@@ -912,7 +913,7 @@ try:
         x_api_key: Optional[str] = Header(default=None),
     ) -> JSONResponse:
         expected_key = os.getenv("SPEAKEASE_API_KEY")
-        if expected_key and x_api_key != expected_key:
+        if expected_key and (not x_api_key or not hmac.compare_digest(x_api_key, expected_key)):
             raise HTTPException(status_code=401, detail="Unauthorized")
 
         content = await file.read()
@@ -968,8 +969,21 @@ class StdlibInferenceHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "Endpoint not found"})
             return
 
-        auth_header = self.headers.get("Authorization") or self.headers.get("X-Service-Token")
-        if not auth_header:
+        expected_secret = os.getenv("ML_SERVICE_SECRET")
+        service_token = self.headers.get("X-Service-Token")
+        auth_header = self.headers.get("Authorization") or service_token
+        if expected_secret:
+            if not service_token or not hmac.compare_digest(service_token, expected_secret):
+                self._send_json(
+                    401,
+                    {
+                        "processing_status": "error",
+                        "pipeline_mode": "direct_audio",
+                        "error": "Unauthorized: Invalid or missing X-Service-Token.",
+                    },
+                )
+                return
+        elif not auth_header:
             self._send_json(
                 401,
                 {
@@ -981,13 +995,14 @@ class StdlibInferenceHandler(BaseHTTPRequestHandler):
             return
 
         content_len = int(self.headers.get("Content-Length", "0") or "0")
-        if content_len <= 0:
+        max_body_bytes = 35 * 1024 * 1024
+        if content_len <= 0 or content_len > max_body_bytes:
             self._send_json(
-                400,
+                413 if content_len > max_body_bytes else 400,
                 {
                     "processing_status": "error",
                     "pipeline_mode": "direct_audio",
-                    "error": "Empty request body",
+                    "error": "Request body too large" if content_len > max_body_bytes else "Empty request body",
                 },
             )
             return

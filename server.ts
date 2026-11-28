@@ -1,17 +1,16 @@
+import "dotenv/config";
+import crypto from "crypto";
 import express from "express";
 import path from "path";
 import multer from "multer";
 import { spawnSync } from "child_process";
-import { GoogleGenAI, Type } from "@google/genai";
+import { GoogleGenAI, Type, ThinkingLevel } from "@google/genai";
 import { createClient } from "@supabase/supabase-js";
-import dotenv from "dotenv";
 import { z } from "zod";
 import { toExpressHandler } from "corsair";
 import { buildCorsairToolDefs } from "@corsair-dev/mcp";
 import pg from "pg";
 import { corsairClient } from "./corsair";
-
-dotenv.config();
 
 import { runSpeechAnalysisPipeline } from "./src/services/ai/speechAnalysisPipeline";
 import { analyzeAudioWithPythonMLService } from "./src/services/ai/stammeringDetectionClient";
@@ -29,15 +28,13 @@ import {
 } from "./src/services/ai/clinicalAssistantContext";
 
 const { Pool } = pg;
-const POOLER_DB_URL = "postgresql://postgres.dbpcjfhrswhphitltpgb:SpeakEase%401234@aws-0-ap-south-1.pooler.supabase.com:6543/postgres";
-const rawDbUrl = process.env.DATABASE_URL;
+const rawDbUrl = process.env.DATABASE_URL?.trim();
 const isPlaceholder =
   !rawDbUrl ||
   rawDbUrl.includes("YOUR_POSTGRES_URL") ||
   rawDbUrl.includes("[YOUR-PASSWORD]") ||
-  rawDbUrl.includes("YOUR-PASSWORD") ||
-  rawDbUrl.includes("db.dbpcjfhrswhphitltpgb.supabase.co");
-const dbUrl = isPlaceholder ? POOLER_DB_URL : rawDbUrl;
+  rawDbUrl.includes("YOUR-PASSWORD");
+const dbUrl = isPlaceholder ? null : rawDbUrl;
 
 const INIT_SCHEMA_SQL = `
     CREATE TABLE IF NOT EXISTS session_audio (
@@ -48,15 +45,16 @@ const INIT_SCHEMA_SQL = `
     );`;
 
 let pool: pg.Pool | null = null;
-try {
-  pool = new Pool({
-    connectionString: dbUrl,
-    ssl: { rejectUnauthorized: false }
-  });
-  pool.on("error", (err) => {
-    console.warn("[pg pool notice]:", err.message);
-  });
-  pool.query(`
+if (dbUrl) {
+  try {
+    pool = new Pool({
+      connectionString: dbUrl,
+      ssl: { rejectUnauthorized: false }
+    });
+    pool.on("error", (err) => {
+      console.warn("[pg pool notice]:", err.message);
+    });
+    pool.query(`
     CREATE TABLE IF NOT EXISTS session_audio (
       session_id UUID PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
       audio_data BYTEA NOT NULL,
@@ -241,10 +239,13 @@ try {
       END IF;
     END $$;
   `).catch(err => {
-    console.warn("Could not verify session_audio or unique constraints:", err.message);
-  });
-} catch (e: any) {
-  console.warn("Postgres pool init error:", e.message);
+      console.warn("Could not verify session_audio or unique constraints:", err.message);
+    });
+  } catch (e: any) {
+    console.warn("Postgres pool init error:", e.message);
+  }
+} else {
+  console.warn("[db] DATABASE_URL not configured; direct Postgres pool features are disabled.");
 }
 
 const app = express();
@@ -328,26 +329,118 @@ const getSupabaseClient = (req: express.Request) => {
   );
 };
 
+const getResolvedSupabaseUrl = () => {
+  const rawUrl = process.env.VITE_SUPABASE_URL || "";
+  const cleanedUrl = rawUrl.replace(/\/rest\/v1\/?$/, "").replace(/\/+$/, "");
+  return (cleanedUrl && !cleanedUrl.includes("placeholder")) ? cleanedUrl : DEFAULT_SUPABASE_URL;
+};
+
+const isValidServiceToken = (tokenHeader: string | string[] | undefined): boolean => {
+  const expected = process.env.ML_SERVICE_SECRET?.trim();
+  if (!expected || typeof tokenHeader !== "string" || !tokenHeader) return false;
+  const a = Buffer.from(tokenHeader);
+  const b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+};
+
+const isAllowedSupabaseStorageUrl = (rawUrl: string): boolean => {
+  try {
+    const parsed = new URL(rawUrl);
+    const allowedOrigin = new URL(getResolvedSupabaseUrl());
+    return (
+      parsed.protocol === "https:" &&
+      parsed.hostname === allowedOrigin.hostname &&
+      parsed.pathname.startsWith("/storage/v1/")
+    );
+  } catch {
+    return false;
+  }
+};
+
+const requireClinicianOrAdmin = async (
+  req: express.Request,
+  res: express.Response
+): Promise<{ supabase: any; user: any; role: string } | null> => {
+  const supabase = getSupabaseClient(req);
+  if (!supabase) {
+    res.status(401).json({ error: "Unauthorized: Missing authorization header." });
+    return null;
+  }
+  const token = req.headers.authorization?.replace(/^Bearer\s+/i, "") || "";
+  const { data: { user }, error: authErr } = await supabase.auth.getUser(token);
+  if (authErr || !user) {
+    res.status(401).json({ error: "Unauthorized: Invalid or expired session token." });
+    return null;
+  }
+
+  const isDemoAdmin = user.email?.toLowerCase() === "admin@gmail.com";
+  if (isDemoAdmin) {
+    return { supabase, user, role: "ADMIN" };
+  }
+
+  const { data: profile } = await supabase
+    .from("profiles")
+    .select("role")
+    .eq("id", user.id)
+    .maybeSingle();
+
+  const role = profile?.role || "";
+  if (role === "SLP" || role === "ADMIN") {
+    return { supabase, user, role };
+  }
+
+  const { data: slpRow } = await supabase
+    .from("slps")
+    .select("id")
+    .or(`user_id.eq.${user.id},id.eq.${user.id}`)
+    .maybeSingle();
+
+  if (slpRow) {
+    return { supabase, user, role: "SLP" };
+  }
+
+  res.status(403).json({ error: "Forbidden: Clinician or Administrator privileges required." });
+  return null;
+};
+
 // API routes go here FIRST
 
-// Profile avatar upload endpoint
+// Profile avatar upload endpoint (authenticated, image-validated)
+const ALLOWED_AVATAR_MIME_TO_EXT: Record<string, string> = {
+  "image/jpeg": ".jpg",
+  "image/jpg": ".jpg",
+  "image/png": ".png",
+  "image/webp": ".webp",
+  "image/gif": ".gif",
+};
+
 app.post("/api/upload-avatar", upload.single("avatar"), async (req, res) => {
   try {
+    const supabase = getSupabaseClient(req);
+    if (!supabase) return res.status(401).json({ error: "Unauthorized" });
+
+    const token = req.headers.authorization?.replace(/^Bearer\s+/i, "") || "";
+    const { data: { user }, error: authErr } = await supabase.auth.getUser(token);
+    if (authErr || !user) {
+      return res.status(401).json({ error: "Unauthorized" });
+    }
+
     const file = req.file;
     if (!file) {
       return res.status(400).json({ error: "No image file uploaded" });
     }
 
-    const userId = req.body.userId || "user";
-    const ext = path.extname(file.originalname) || ".jpg";
-    const fileName = `user_${userId}_${Date.now()}${ext}`;
+    const ext = ALLOWED_AVATAR_MIME_TO_EXT[file.mimetype?.toLowerCase() || ""];
+    if (!ext) {
+      return res.status(400).json({ error: "Unsupported file type. Please upload PNG, JPEG, WebP, or GIF." });
+    }
 
-    const rawUrl = process.env.VITE_SUPABASE_URL || "";
-    const cleanedUrl = rawUrl.replace(/\/rest\/v1\/?$/, "").replace(/\/+$/, "");
-    const supabaseUrl = (cleanedUrl && !cleanedUrl.includes("placeholder")) ? cleanedUrl : DEFAULT_SUPABASE_URL;
-    const envKey = process.env.VITE_SUPABASE_ANON_KEY || "";
-    const supabaseAnonKey = (envKey && !envKey.includes("placeholder")) ? envKey : DEFAULT_SUPABASE_ANON_KEY;
-    const supabase = createClient(supabaseUrl, supabaseAnonKey);
+    if (file.size > 5 * 1024 * 1024) {
+      return res.status(400).json({ error: "Image size must be less than 5MB." });
+    }
+
+    const safeUserId = user.id.replace(/[^a-zA-Z0-9_-]/g, "");
+    const fileName = `user_${safeUserId}_${Date.now()}${ext}`;
 
     const { data, error } = await supabase.storage
       .from("avatars")
@@ -357,19 +450,8 @@ app.post("/api/upload-avatar", upload.single("avatar"), async (req, res) => {
       });
 
     if (error) {
-      console.warn("Storage upload error in server route:", error);
-      // If storage API fails, write directly into storage.objects via pool
-      if (pool) {
-        const publicUrl = `${supabaseUrl}/storage/v1/object/public/avatars/${fileName}`;
-        await pool.query(
-          `INSERT INTO storage.objects (bucket_id, name, owner, metadata) 
-           VALUES ('avatars', $1, NULL, $2)
-           ON CONFLICT (bucket_id, name) DO NOTHING`,
-          [fileName, JSON.stringify({ mimetype: file.mimetype, size: file.size })]
-        ).catch(e => console.warn("Pool direct storage insert:", e.message));
-        return res.json({ publicUrl, fileName });
-      }
-      return res.status(500).json({ error: error.message });
+      console.warn("Storage upload error in server route:", error.message);
+      return res.status(500).json({ error: "Failed to upload avatar image to storage." });
     }
 
     const { data: publicUrlData } = supabase.storage.from("avatars").getPublicUrl(data.path);
@@ -921,8 +1003,12 @@ app.post("/api/corsair/sync/clinician_review", async (req, res) => {
   }
 });
 
-// Built-in Corsair Management handler (handles /api/corsair/ok, /api/corsair/tenants, etc.)
-app.use("/api/corsair", toExpressHandler(corsairClient));
+// Built-in Corsair Management handler (protected behind Clinician/Admin auth)
+app.use("/api/corsair", async (req, res, next) => {
+  const auth = await requireClinicianOrAdmin(req, res);
+  if (!auth) return;
+  return next();
+}, toExpressHandler(corsairClient));
 
 
 app.get("/api/audio/:sessionId", async (req, res) => {
@@ -1098,7 +1184,9 @@ app.get("/api/admin/users", async (req, res) => {
 // SAFETY: Development evaluation only. No clinical patient writes.
 // ========================================================
 
-app.get("/api/dev/eval/dataset-info", (_req, res) => {
+app.get("/api/dev/eval/dataset-info", async (req, res) => {
+  const auth = await requireClinicianOrAdmin(req, res);
+  if (!auth) return;
   return res.json({
     success: true,
     dataset: DISFLUENCY_SPEECH_METADATA,
@@ -1106,6 +1194,8 @@ app.get("/api/dev/eval/dataset-info", (_req, res) => {
 });
 
 app.get("/api/dev/eval/samples", async (req, res) => {
+  const auth = await requireClinicianOrAdmin(req, res);
+  if (!auth) return;
   try {
     const limit = Math.min(10, Math.max(1, parseInt(req.query.limit as string) || 5));
     const samples = await fetchLiveValidationSamples(limit);
@@ -1120,6 +1210,8 @@ app.get("/api/dev/eval/samples", async (req, res) => {
 });
 
 app.post("/api/dev/eval/run", async (req, res) => {
+  const auth = await requireClinicianOrAdmin(req, res);
+  if (!auth) return;
   try {
     const limit = Math.min(10, Math.max(1, parseInt(req.body?.limit as string) || 3));
     const report = await runDisfluencyEvaluation(limit);
@@ -1133,7 +1225,9 @@ app.post("/api/dev/eval/run", async (req, res) => {
   }
 });
 
-app.get("/api/dev/eval/latest-report", async (_req, res) => {
+app.get("/api/dev/eval/latest-report", async (req, res) => {
+  const auth = await requireClinicianOrAdmin(req, res);
+  if (!auth) return;
   try {
     let report = getLatestEvaluationReport();
     if (!report) {
@@ -1277,7 +1371,7 @@ app.post("/api/speech/analyze", async (req, res) => {
       return res.status(404).json({ error: "Session not found" });
     }
 
-    if (sessionInfo.user_id !== user.id && (!userId || user.id !== userId)) {
+    if (sessionInfo.user_id !== user.id) {
       return res.status(403).json({ error: "Forbidden: Not session owner" });
     }
 
@@ -1290,9 +1384,15 @@ app.post("/api/speech/analyze", async (req, res) => {
       mimeType = savedAudio.mimeType;
     }
 
-    if (!audioBuffer && audioUrl) {
+    if (!audioBuffer && typeof audioUrl === "string" && audioUrl.trim().length > 0) {
+      if (!isAllowedSupabaseStorageUrl(audioUrl.trim())) {
+        return res.status(400).json({ error: "Invalid audioUrl: Only authorized Supabase Storage URLs are allowed." });
+      }
       try {
-        const audioFetch = await fetch(audioUrl);
+        const audioFetch = await fetch(audioUrl.trim(), {
+          redirect: "error",
+          signal: AbortSignal.timeout(10000),
+        });
         if (audioFetch.ok) {
           const ab = await audioFetch.arrayBuffer();
           audioBuffer = Buffer.from(ab);
@@ -1345,7 +1445,7 @@ app.post("/api/analyze-speech", upload.single("audio"), async (req, res) => {
   const supabase = getSupabaseClient(req);
   try {
     if (!supabase) {
-      console.log("No supabase client created, authHeader:", req.headers.authorization);
+      console.warn("[analyze-speech] Missing authorization header.");
       return res.status(401).json({ error: "Unauthorized" });
     }
 
@@ -1475,7 +1575,7 @@ app.post("/api/sessions/:sessionId/retry-analysis", async (req, res) => {
     }
 
     if (sessionInfo.user_id !== user.id) {
-      return res.status(401).json({ error: "Forbidden: Not session owner" });
+      return res.status(403).json({ error: "Forbidden: Not session owner" });
     }
 
     let targetPassageText: string | null = null;
@@ -1551,9 +1651,10 @@ const handleAnalyzeAudioEndpoint = async (req: express.Request, res: express.Res
       });
     }
 
-    // If Bearer token provided without internal service token, verify Supabase user
-    const expectedServiceToken = process.env.ML_SERVICE_SECRET || "speakease-internal-ml";
-    if (serviceToken !== expectedServiceToken) {
+    // Verify either an explicitly configured internal service token OR a valid Supabase user session
+    const hasValidServiceToken = isValidServiceToken(serviceToken);
+    let authedSupabase: any = null;
+    if (!hasValidServiceToken) {
       const supabase = getSupabaseClient(req);
       if (!supabase) {
         return res.status(401).json({
@@ -1562,7 +1663,7 @@ const handleAnalyzeAudioEndpoint = async (req: express.Request, res: express.Res
         });
       }
       const { data: { user }, error: authErr } = await supabase.auth.getUser(
-        authHeader?.replace("Bearer ", "") || ""
+        authHeader?.replace(/^Bearer\s+/i, "") || ""
       );
       if (authErr || !user) {
         return res.status(401).json({
@@ -1570,6 +1671,7 @@ const handleAnalyzeAudioEndpoint = async (req: express.Request, res: express.Res
           error: "Unauthorized: Invalid or expired session token.",
         });
       }
+      authedSupabase = supabase;
     }
 
     let audioBuffer: Buffer | null = null;
@@ -1577,13 +1679,32 @@ const handleAnalyzeAudioEndpoint = async (req: express.Request, res: express.Res
       audioBuffer = req.file.buffer;
     } else if (req.body?.audio_base64 && typeof req.body.audio_base64 === "string") {
       audioBuffer = Buffer.from(req.body.audio_base64, "base64");
-    } else if (req.body?.sessionId && pool) {
-      const row = await pool.query(
-        "SELECT audio_data FROM session_audio WHERE session_id = $1",
-        [req.body.sessionId]
-      );
-      if (row.rows.length > 0 && row.rows[0].audio_data) {
-        audioBuffer = row.rows[0].audio_data;
+    } else if (req.body?.sessionId) {
+      // Enforce session access via RLS before retrieving stored session audio
+      if (!hasValidServiceToken) {
+        const { data: sessionInfo, error: sessionErr } = await authedSupabase
+          .from("sessions")
+          .select("id, user_id")
+          .eq("id", req.body.sessionId)
+          .single();
+        if (sessionErr || !sessionInfo) {
+          return res.status(403).json({
+            processing_status: "error",
+            error: "Forbidden: Session not found or access denied.",
+          });
+        }
+        const saved = await retrieveSavedSessionAudio(authedSupabase, sessionInfo.user_id, sessionInfo.id);
+        if (saved) {
+          audioBuffer = saved.audioBuffer;
+        }
+      } else if (pool) {
+        const row = await pool.query(
+          "SELECT audio_data FROM session_audio WHERE session_id = $1",
+          [req.body.sessionId]
+        );
+        if (row.rows.length > 0 && row.rows[0].audio_data) {
+          audioBuffer = row.rows[0].audio_data;
+        }
       }
     }
 
@@ -1618,6 +1739,8 @@ app.post("/api/analyze-audio", upload.single("audio"), handleAnalyzeAudioEndpoin
 
 
 app.get("/api/slp/workflows/logs", async (req, res) => {
+  const auth = await requireClinicianOrAdmin(req, res);
+  if (!auth) return;
   if (!pool) return res.json({ logs: [] });
   try {
     const result = await pool.query("SELECT * FROM audit_logs WHERE event_type = 'WORKFLOW_EXECUTION' ORDER BY created_at DESC LIMIT 50");
@@ -1748,18 +1871,28 @@ app.post("/api/slp/assistant", async (req, res) => {
         slpFullName = slpByUserId.full_name;
       }
     } else {
-      // 2. Fallback to profiles table
+      // 2. Fallback to profiles table and strictly enforce SLP/ADMIN role
       const { data: userProfile } = await supabase
         .from("profiles")
         .select("id, full_name, email, role")
         .eq("id", userAuth.user.id)
         .maybeSingle();
 
+      const isDemoAdmin = userAuth.user.email?.toLowerCase() === "admin@gmail.com";
+      const isClinicianOrAdmin =
+        isDemoAdmin || userProfile?.role === "SLP" || userProfile?.role === "ADMIN";
+
+      if (!isClinicianOrAdmin) {
+        return res.status(403).json({
+          error: "Forbidden: Clinical Assistant is only available to Speech-Language Pathologists and Administrators.",
+        });
+      }
+
       if (userProfile?.full_name) {
         slpFullName = userProfile.full_name;
       }
 
-      // Auto-upsert into slps to ensure patient assignments & joins link cleanly
+      // Auto-upsert into slps only for verified SLP/ADMIN accounts
       try {
         await (supabase.from("slps") as any).upsert([
           {
@@ -2910,19 +3043,22 @@ RULES:
     let reasoningResponse: string | null = null;
     let providerUsed = "";
 
-    // 5a. Try Gemini Reasoning (gemini-4-hydrogen per SDK guidelines)
+    // 5a. Try Gemini Reasoning (gemini-4-hydrogen with ThinkingLevel.LOW for fast clinical assistant latency)
     if (ai) {
       try {
-        const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error("Timeout")), 10000));
-        const genPromise = ai.models.generateContent({
+        const genResponse = await ai.models.generateContent({
           model: "gemini-4-hydrogen",
           contents: promptContext,
-          config: { maxOutputTokens: 1200 }
-        }).then(r => r.text);
+          config: {
+            systemInstruction: `You are a concise, personal clinical assistant for Speech-Language Pathologist ${slpFullName}. Keep responses clear, structured in markdown, and concise (under 400 words). Distinguish measured acoustic data, unconfirmed AI interpretations, and SLP notes. Never diagnose or invent numbers.`,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            abortSignal: AbortSignal.timeout(25000),
+          },
+        });
 
-        const aiResponse: any = await Promise.race([genPromise, timeoutPromise]);
-        if (aiResponse && aiResponse.trim().length > 0) {
-          reasoningResponse = aiResponse.trim();
+        const aiResponse = (genResponse?.text || "").trim();
+        if (aiResponse.length > 0) {
+          reasoningResponse = aiResponse;
           providerUsed = "gemini";
         }
       } catch (geminiErr: any) {
@@ -3023,7 +3159,7 @@ app.use((err: any, req: express.Request, res: express.Response, next: express.Ne
   if (req.originalUrl.startsWith("/api") || req.originalUrl.startsWith("/analyze-audio")) {
     console.error("[API Middleware Error]:", err?.message || err);
     const status = err?.status || err?.statusCode || 500;
-    const safeStatus = status === 502 || status === 503 || status === 504 || status === 403 ? 500 : status;
+    const safeStatus = status === 502 || status === 503 || status === 504 ? 500 : status;
     return res.status(safeStatus).json({
       error: err?.message || "Unexpected server error while processing API request.",
     });

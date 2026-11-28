@@ -1,6 +1,7 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
 import { supabase } from "../../lib/supabase";
 import { useAuth } from "../../contexts/AuthContext";
+import { usePortalSync } from "../../contexts/PortalSyncContext";
 import { LiveSession, SLP } from "../../types/supabase";
 import { Card, CardContent } from "../ui/Card";
 import { Button } from "../ui/Button";
@@ -8,12 +9,18 @@ import { Badge } from "../ui/Badge";
 import { Avatar } from "../Avatar";
 import { LiveVideoCallModal } from "../live/LiveVideoCallModal";
 import {
+  sendLiveSessionNotification,
+  verifyActivePatientAssignment,
+  checkForSessionConflict
+} from "../../lib/liveSessionUtils";
+import {
   Video,
   Calendar,
   Clock,
   CheckCircle2,
   XCircle,
-  Ban
+  Ban,
+  AlertCircle
 } from "lucide-react";
 
 interface ExtendedLiveSession extends LiveSession {
@@ -22,16 +29,22 @@ interface ExtendedLiveSession extends LiveSession {
 
 export function PatientLiveSessionsCard() {
   const { profile } = useAuth();
+  const { notifyIncomingRequestResolved, refreshPendingIncomingRequests } = usePortalSync();
   const [loading, setLoading] = useState(true);
   const [sessions, setSessions] = useState<ExtendedLiveSession[]>([]);
   const [actionLoading, setActionLoading] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionSuccess, setActionSuccess] = useState<string | null>(null);
+  const [realtimeNonce, setRealtimeNonce] = useState(0);
   const [cancelModalSession, setCancelModalSession] = useState<ExtendedLiveSession | null>(null);
   const [selectedCallSession, setSelectedCallSession] = useState<ExtendedLiveSession | null>(null);
 
-  const fetchPatientLiveSessions = async () => {
+  const fetchPatientLiveSessions = useCallback(async (options?: { silent?: boolean }) => {
     if (!profile?.id) return;
     try {
-      setLoading(true);
+      if (!options?.silent) {
+        setLoading(true);
+      }
       const { data, error } = await (supabase.from("live_sessions") as any)
         .select(`
           *,
@@ -46,18 +59,22 @@ export function PatientLiveSessionsCard() {
     } catch (err) {
       console.error("Error fetching patient live sessions:", err);
     } finally {
-      setLoading(false);
+      if (!options?.silent) {
+        setLoading(false);
+      }
     }
-  };
+  }, [profile?.id]);
 
   useEffect(() => {
+    if (!profile?.id) return;
+    let isActive = true;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
     fetchPatientLiveSessions();
 
-    if (!profile?.id) return;
-
-    // Supabase Realtime channel for live sessions updates
+    // Supabase Realtime channel for live sessions updates with reconnect + polling fallback
     const channel = supabase
-      .channel("patient_live_sessions_changes")
+      .channel(`patient_live_sessions_card_${profile.id}_${Date.now()}`)
       .on(
         "postgres_changes",
         {
@@ -67,77 +84,138 @@ export function PatientLiveSessionsCard() {
           filter: `patient_id=eq.${profile.id}`
         },
         () => {
-          fetchPatientLiveSessions();
+          if (isActive) fetchPatientLiveSessions({ silent: true });
         }
       )
-      .subscribe();
+      .subscribe((status) => {
+        if (!isActive) return;
+        if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
+          if (reconnectTimer) clearTimeout(reconnectTimer);
+          reconnectTimer = setTimeout(() => {
+            if (isActive) setRealtimeNonce((n) => n + 1);
+          }, 4000);
+        }
+      });
+
+    const pollInterval = setInterval(() => {
+      if (isActive) fetchPatientLiveSessions({ silent: true });
+    }, 20000);
 
     return () => {
+      isActive = false;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      clearInterval(pollInterval);
       supabase.removeChannel(channel);
     };
-  }, [profile?.id]);
+  }, [profile?.id, realtimeNonce, fetchPatientLiveSessions]);
 
   const handleRespondSession = async (
     session: ExtendedLiveSession,
     newStatus: "confirmed" | "rejected"
   ) => {
+    if (!profile?.id || actionLoading || session.requested_by !== "slp" || session.status !== "pending") return;
     try {
       setActionLoading(session.id);
+      setActionError(null);
+      setActionSuccess(null);
 
-      // Update session status in DB
-      const { error: updateErr } = await (supabase.from("live_sessions") as any)
+      // Verify active assignment & no overlapping conflict before accepting
+      if (newStatus === "confirmed") {
+        const isActive = await verifyActivePatientAssignment(session.slp_id, profile.id);
+        if (!isActive) {
+          throw new Error(
+            "Cannot accept session: You no longer have an active care connection with this clinician."
+          );
+        }
+
+        const conflictMsg = await checkForSessionConflict(
+          session.slp_id,
+          profile.id,
+          session.scheduled_start,
+          session.scheduled_end,
+          session.id
+        );
+        if (conflictMsg) {
+          throw new Error(conflictMsg);
+        }
+      }
+
+      // Update session status in DB strictly scoped to pending status
+      const { data: updatedRow, error: updateErr } = await (supabase.from("live_sessions") as any)
         .update({
           status: newStatus,
           updated_at: new Date().toISOString()
         })
         .eq("id", session.id)
-        .eq("patient_id", profile?.id); // Security: ensure only target patient can respond
+        .eq("patient_id", profile.id)
+        .eq("status", "pending")
+        .select("id, status")
+        .maybeSingle();
 
       if (updateErr) throw updateErr;
+      if (!updatedRow) {
+        throw new Error(
+          "This request could not be updated because it was already processed or cancelled."
+        );
+      }
 
-      // Send in-app notification to SLP
+      // Immediately sync sidebar & Sessions tab badges in the same tab
+      notifyIncomingRequestResolved();
+
+      const dateStr = new Date(session.scheduled_start).toLocaleDateString("en-US", {
+        weekday: "short",
+        month: "short",
+        day: "numeric"
+      });
+      const timeStr = new Date(session.scheduled_start).toLocaleTimeString("en-US", {
+        hour: "numeric",
+        minute: "2-digit"
+      });
+
+      // Send in-app notification to SLP via live_session_id
       if (session.slps?.user_id) {
-        const dateStr = new Date(session.scheduled_start).toLocaleDateString("en-US", {
-          weekday: "short",
-          month: "short",
-          day: "numeric"
-        });
-        const timeStr = new Date(session.scheduled_start).toLocaleTimeString("en-US", {
-          hour: "numeric",
-          minute: "2-digit"
-        });
-
         const slpNotifTitle =
-          newStatus === "confirmed" ? "Session Request Accepted" : "Session Request Declined";
+          newStatus === "confirmed" ? "Live Session Request Accepted" : "Live Session Request Declined";
 
         const slpNotifMsg =
           newStatus === "confirmed"
             ? `${profile?.full_name || "Patient"} accepted your live session request for ${dateStr} at ${timeStr}.`
-            : `${profile?.full_name || "Patient"} declined your live session request for ${dateStr} at ${timeStr}.`;
+            : `${profile?.full_name || "Patient"} declined your live session request for ${dateStr} at ${timeStr}. The time slot has been released.`;
 
-        await (supabase.from("notifications") as any).insert({
-          user_id: session.slps.user_id,
-          session_id: session.id,
+        const notifRes = await sendLiveSessionNotification({
+          recipientUserId: session.slps.user_id,
+          liveSessionId: session.id,
           type: newStatus === "confirmed" ? "live_session_accepted" : "live_session_rejected",
           title: slpNotifTitle,
-          message: slpNotifMsg,
-          is_read: false
+          message: slpNotifMsg
         });
+
+        if (!notifRes.ok) {
+          console.error("Session updated, but SLP notification failed:", notifRes.error);
+        }
       }
 
-      await fetchPatientLiveSessions();
+      setActionSuccess(
+        newStatus === "confirmed"
+          ? `Confirmed live session with ${session.slps?.full_name || "your clinician"} for ${dateStr} at ${timeStr}.`
+          : `Declined live session request for ${dateStr} at ${timeStr}. The time slot has been released.`
+      );
+
+      await fetchPatientLiveSessions({ silent: true });
     } catch (err: any) {
       console.error("Failed to respond to live session request:", err);
-      alert(err.message || "Failed to update session request.");
+      setActionError(err.message || "Failed to update session request.");
     } finally {
       setActionLoading(null);
     }
   };
 
   const handleCancelSession = async () => {
-    if (!cancelModalSession || !profile?.id) return;
+    if (!cancelModalSession || !profile?.id || actionLoading) return;
     try {
       setActionLoading(cancelModalSession.id);
+      setActionError(null);
+      setActionSuccess(null);
 
       const { error: cancelErr } = await (supabase.from("live_sessions") as any)
         .update({
@@ -149,27 +227,32 @@ export function PatientLiveSessionsCard() {
 
       if (cancelErr) throw cancelErr;
 
-      // Notify SLP
+      // Notify SLP via live_session_id
       if (cancelModalSession.slps?.user_id) {
         const dateStr = new Date(cancelModalSession.scheduled_start).toLocaleDateString(
           "en-US",
           { weekday: "short", month: "short", day: "numeric" }
         );
-        await (supabase.from("notifications") as any).insert({
-          user_id: cancelModalSession.slps.user_id,
-          session_id: cancelModalSession.id,
+        const notifRes = await sendLiveSessionNotification({
+          recipientUserId: cancelModalSession.slps.user_id,
+          liveSessionId: cancelModalSession.id,
           type: "live_session_cancelled",
           title: "Live Session Cancelled",
-          message: `${profile.full_name || "Patient"} cancelled the scheduled live session for ${dateStr}.`,
-          is_read: false
+          message: `${profile.full_name || "Patient"} cancelled the live session for ${dateStr}.`
         });
+
+        if (!notifRes.ok) {
+          console.error("Session cancelled, but SLP notification failed:", notifRes.error);
+        }
       }
 
       setCancelModalSession(null);
-      await fetchPatientLiveSessions();
+      setActionSuccess("Live session cancelled and your clinician has been notified.");
+      void refreshPendingIncomingRequests();
+      await fetchPatientLiveSessions({ silent: true });
     } catch (err: any) {
       console.error("Failed to cancel live session:", err);
-      alert(err.message || "Failed to cancel live session.");
+      setActionError(err.message || "Failed to cancel live session.");
     } finally {
       setActionLoading(null);
     }
@@ -184,12 +267,26 @@ export function PatientLiveSessionsCard() {
     return null;
   }
 
-  if (pendingRequests.length === 0 && upcomingConfirmed.length === 0) {
+  if (pendingRequests.length === 0 && upcomingConfirmed.length === 0 && !actionSuccess && !actionError) {
     return null;
   }
 
   return (
     <div className="space-y-4 my-6">
+      {actionError && (
+        <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs flex items-center gap-2">
+          <AlertCircle className="h-4 w-4 shrink-0 text-red-600" />
+          <span>{actionError}</span>
+        </div>
+      )}
+
+      {actionSuccess && (
+        <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs flex items-center gap-2">
+          <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+          <span>{actionSuccess}</span>
+        </div>
+      )}
+
       {/* 1. Pending Live Session Requests */}
       {pendingRequests.map((session) => {
         const dateStr = new Date(session.scheduled_start).toLocaleDateString("en-US", {
@@ -208,6 +305,7 @@ export function PatientLiveSessionsCard() {
         });
 
         const isBusy = actionLoading === session.id;
+        const isPatientRequested = session.requested_by === "patient";
 
         return (
           <Card
@@ -223,7 +321,7 @@ export function PatientLiveSessionsCard() {
                   <div className="space-y-1">
                     <div className="flex items-center gap-2 flex-wrap">
                       <Badge className="bg-amber-100 text-amber-800 hover:bg-amber-100 font-semibold text-xs border border-amber-200">
-                        Live Session Request
+                        {isPatientRequested ? "Awaiting SLP Approval" : "Live Session Request"}
                       </Badge>
                       <span className="text-xs text-slate-500 font-medium">
                         {session.duration} minutes
@@ -231,7 +329,7 @@ export function PatientLiveSessionsCard() {
                     </div>
 
                     <h3 className="text-base font-bold text-slate-900">
-                      {session.requested_by === "patient"
+                      {isPatientRequested
                         ? `Requested session with ${session.slps?.full_name || "Clinician"}`
                         : `${session.slps?.full_name || "Speech Pathologist"} requested a live session`}
                     </h3>
@@ -255,31 +353,45 @@ export function PatientLiveSessionsCard() {
                   </div>
                 </div>
 
-                {/* Accept / Decline Action Buttons */}
+                {/* Action Buttons: only SLP-initiated requests can be accepted/declined by patient */}
                 <div className="flex items-center gap-2.5 shrink-0 pt-2 md:pt-0">
-                  <Button
-                    variant="outline"
-                    onClick={() => handleRespondSession(session, "rejected")}
-                    disabled={isBusy}
-                    className="border-slate-300 text-slate-700 hover:bg-slate-100 hover:text-slate-900 cursor-pointer text-xs h-9 px-4 font-semibold"
-                  >
-                    <XCircle className="h-4 w-4 mr-1.5 text-slate-400" />
-                    Decline
-                  </Button>
-                  <Button
-                    onClick={() => handleRespondSession(session, "confirmed")}
-                    disabled={isBusy}
-                    className="bg-indigo-600 hover:bg-indigo-700 text-white cursor-pointer text-xs h-9 px-4 font-semibold shadow-xs"
-                  >
-                    {isBusy ? (
-                      <span className="h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent" />
-                    ) : (
-                      <>
-                        <CheckCircle2 className="h-4 w-4 mr-1.5" />
-                        Accept Session
-                      </>
-                    )}
-                  </Button>
+                  {isPatientRequested ? (
+                    <Button
+                      variant="outline"
+                      onClick={() => setCancelModalSession(session)}
+                      disabled={isBusy}
+                      className="border-rose-200 text-rose-700 hover:bg-rose-50 cursor-pointer text-xs h-9 px-4 font-semibold"
+                    >
+                      <Ban className="h-4 w-4 mr-1.5" />
+                      Cancel Request
+                    </Button>
+                  ) : (
+                    <>
+                      <Button
+                        variant="outline"
+                        onClick={() => handleRespondSession(session, "rejected")}
+                        disabled={isBusy}
+                        className="border-rose-200 text-rose-700 hover:bg-rose-50 hover:text-rose-800 cursor-pointer text-xs h-9 px-4 font-semibold"
+                      >
+                        <XCircle className="h-4 w-4 mr-1.5 text-rose-500" />
+                        Reject
+                      </Button>
+                      <Button
+                        onClick={() => handleRespondSession(session, "confirmed")}
+                        disabled={isBusy}
+                        className="bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer text-xs h-9 px-4 font-semibold shadow-xs"
+                      >
+                        {isBusy ? (
+                          <span className="h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent" />
+                        ) : (
+                          <>
+                            <CheckCircle2 className="h-4 w-4 mr-1.5" />
+                            Accept Request
+                          </>
+                        )}
+                      </Button>
+                    </>
+                  )}
                 </div>
               </div>
             </CardContent>

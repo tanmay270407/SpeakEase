@@ -7,6 +7,7 @@ import { Avatar } from "../../components/Avatar";
 import { AudioPlayer } from "../../components/AudioPlayer";
 import { supabase } from "../../lib/supabase";
 import { useAuth } from "../../contexts/AuthContext";
+import { usePortalSync } from "../../contexts/PortalSyncContext";
 import { 
   Clock, 
   Activity, 
@@ -68,10 +69,13 @@ interface SessionRecord {
 
 export function SLPSessions() {
   const { profile } = useAuth();
+  const { pendingIncomingRequestCount } = usePortalSync();
   const [searchParams, setSearchParams] = useSearchParams();
 
   // Top mode tab: "live_sessions" | "practice_logs" | "availability"
   const initialTabParam = searchParams.get("tab");
+  const initialSubTabParam = searchParams.get("subtab");
+  const highlightLiveSessionId = searchParams.get("liveSessionId");
   const [topTab, setTopTab] = useState<"live_sessions" | "practice_logs" | "availability">(
     initialTabParam === "availability"
       ? "availability"
@@ -79,6 +83,18 @@ export function SLPSessions() {
       ? "live_sessions"
       : "practice_logs"
   );
+
+  // Sync topTab when navigating via notifications (e.g. /slp/sessions?tab=live_sessions&subtab=requests)
+  useEffect(() => {
+    const tabParam = searchParams.get("tab");
+    if (tabParam === "availability") {
+      setTopTab("availability");
+    } else if (tabParam === "live" || tabParam === "live_sessions") {
+      setTopTab("live_sessions");
+    } else if (tabParam === "practice_logs") {
+      setTopTab("practice_logs");
+    }
+  }, [searchParams]);
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -337,6 +353,11 @@ export function SLPSessions() {
         >
           <Video className="w-4 h-4 text-indigo-600" />
           <span>Live Telehealth Sessions</span>
+          {pendingIncomingRequestCount > 0 && (
+            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-500 text-white">
+              {pendingIncomingRequestCount}
+            </span>
+          )}
         </button>
 
         <button
@@ -353,7 +374,16 @@ export function SLPSessions() {
       </div>
 
       {topTab === "live_sessions" ? (
-        <SLPLiveSessionsTab />
+        <SLPLiveSessionsTab
+          initialSubTab={
+            initialSubTabParam === "requests" ||
+            initialSubTabParam === "upcoming" ||
+            initialSubTabParam === "history"
+              ? initialSubTabParam
+              : undefined
+          }
+          highlightSessionId={highlightLiveSessionId}
+        />
       ) : topTab === "availability" ? (
         <SLPAvailabilityManager />
       ) : (
